@@ -21,6 +21,8 @@ def write_dot(tree, u, data, title="", match=None):
         for c in sorted(tree.clusters[v]):
             e = ("c", c)
             parts.append(f'<font color="{col(e)}"><b>C{c}</b> ({len(data.clusters[c])} SNVs)</font>')
+        if getattr(tree, "dbl", None) and tree.dbl[v] is not None:
+            parts.append("<b>×2</b>")
         for s, (a, b) in sorted(tree.cn[v].items()):
             e = ("s", s, (a, b))
             parts.append(f'<font color="{col(e)}">s{s}: ({a},{b})</font>')

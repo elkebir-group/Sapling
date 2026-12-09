@@ -12,7 +12,7 @@ Each copy-number line on an edge that carries clusters reads
 for the SNVs of each cluster of the edge that lie on the segment: before the change (after the
 parent state), undetermined (on the arrow) and after the change (after the child state), as
 computed by grow.order_counts. Clusters with a count of 0 are left out of a bracket, and an
-empty bracket is left off.
+empty bracket is left off. A doubling edge is labeled "×2" (every segment from (a,b) to (2a,2b)).
 """
 import argparse
 import json
@@ -58,8 +58,14 @@ def draw(bulk, tree, u, M, title, out, node_word="clone", match=None, missing=No
     col = (lambda e: "black") if match is None else (lambda e: "darkgreen" if match.get(e) else "red")
     for v in range(1, tree.k):
         parts = [f'<font color="{col(("c", c))}"><b>C{c} ({int((bulk.cluster == c).sum())} SNVs)</b></font>' for c in sorted(tree.clusters[v])]
+        if tree.dbl[v] is not None:
+            parts.insert(0, '<b>×2</b> (doubling)')
+        reg = tree.region()[v] if tree.has_doubling else None
         for s, B in sorted(tree.cn[v].items()):
             line = cn_line(bulk, st[s][tree.parent[v]], B, s, counts.get((v, s)))
+            if reg is not None:  # below a doubling: the event (s, B) of that region
+                parts.append(f'<font color="black">{line}</font>')
+                continue
             parts.append(f'<font color="{col(("s", s, B))}">{line}</font>')
         L.append(f'  {tree.parent[v]} -> {v} [label=<{"<br/>".join(parts) or "—"}>];')
     if missing:
@@ -87,10 +93,14 @@ def draw_run(instance, run_json, out, desc="inferred by growing"):
     tr = r["tree"]
     if "M" not in tr:
         raise SystemExit(f"{run_json} has no multiplicities (M); rerun sapling.cn.grow to get them")
-    tree = Tree(tr["parent"], [set(x) for x in tr["clusters"]], [{int(s): tuple(v) for s, v in x.items()} for x in tr["cn"]])
+    dbl = [None] * len(tr["parent"])
+    for j, v in enumerate(tr.get("doubling", [])):
+        dbl[v] = j
+    tree = Tree(tr["parent"], [set(x) for x in tr["clusters"]], [{int(s): tuple(v) for s, v in x.items()} for x in tr["cn"]], dbl)
     events = all_events(b)
     match = per_event_match(tree, true_tree(b, t), events)
-    missing = [f"s{b.segment_ids[e[1]]} {e[2]}" for e in events if e[0] == "s" and e not in tree.node_of()]
+    placed = {(e[1], e[2]) for e in tree.node_of() if e[0] == "s"}  # in any region
+    missing = [f"s{b.segment_ids[e[1]]} {e[2]}" for e in events if e[0] == "s" and (e[1], e[2]) not in placed]
     title = (f"{instance.rstrip('/').split('/')[-1]}, {desc}: loss {r['loss']:.1f}, ground truth {r['gt_loss']:.1f} "
              "(green: same ancestral events as in the truth, red: different)")
     draw(b, tree, np.array(tr["u"]), np.array(tr["M"]), title, out, match=match, missing=missing)

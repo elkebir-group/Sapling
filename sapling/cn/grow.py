@@ -10,32 +10,48 @@ carries at least one event.
 A tree is scored by choosing, for every SNV, the multiplicities that fit its reads best
 among those allowed by its edge and the states of its segment, then solving for the
 usages of every sample with fastppm-CN, and alternating the two (at most `rounds` times).
-The loss is the sum over the samples. Scoring runs in the C++ core (sapling.cn._core, built
+The loss is the sum over the samples. The fit of an SNV to its reads is fastppm-CN's SNV row loss
+with the read-error rate nu (--read-error; default: the instance's noise.json, else 0): the
+binomial loss of the VAF (nu = 0), or the read-error loss, where a read shows the variant with
+probability nu + (1 - 2 nu) VAF and -log is continued below nu by its tangent (finite at every
+VAF). The multiplicity choice, the solves and the reported loss and lower bound use the same loss. With --prior copy (the default) the choice is the MAP:
+binomial NLL minus the log prior on mutated copy numbers, with SNV birth weights omega per
+(cluster, segment) learned in the alternation, and the loss adds the prior terms (score()). Scoring runs in the C++ core (sapling.cn._core, built
 from cpp/), on several threads; score() below is the same scoring in Python.
 
 The search starts from the normal clone and one tumor clone that carries every cluster.
 Each step adds one clone, as a new leaf or by splitting an edge, carrying one event moved
 from another edge or a copy-number event not yet in the tree, and keeps the best `beam`
-trees. Each kept tree is then polished: the best move of whole clones or of single events
+trees. Each kept tree is then polished (--polish-growth all; or only the best kept tree, all
+of them every m steps, or none): the best move of whole clones or of single events
 (at the same number of clones) is applied while one lowers the loss. A move lowers the loss
 when its loss is below the lower bound of the current tree from fastppm-CN. The search stops
-at the requested number of clones, and the best tree is polished once more.
+at the requested number of clones, and the best tree (or, with --final-polish beam, every
+tree of the final beam) is polished once more, to convergence.
 
-Candidates are screened with one round of alternation and at most 10 iterations of
-fastppm-CN per sample; the best of them are then scored fully.
+Candidates are screened with one round of alternation and at most --screen-iterations (10)
+iterations of fastppm-CN per sample; the best of them are then scored fully (--warm-state: from
+the screen's ADMM state). Exact speed-ups of the scoring: --merge-rows (one fastppm-CN row per
+segment and multiplicities), --warm-state, --kappa-reuse (screens only), and --batch-accept in
+polishing (several confirmed moves per sweep). Polishing can keep the screened
+losses of moves across sweeps (--polish-reuse, moves.py), stop a polish that joins an earlier
+one of the same step (--polish-merge), and drop moves that contradict the cluster frequencies
+estimated from the reads (--move-filter, filter.py).
 """
 import argparse
 import json
+import math
 import time
 
 import numpy as np
 
 import fastppm
 
-from . import _core
+from . import _core, moves as mv
 from .data import NORMAL, load_bulk, load_truth
+from .filter import FrequencyFilter, prevalence_bounds
 from .run import ancestor_agreement, fmt, relations
-from .tree import Tree, snv_option_kinds, snv_options
+from .tree import Tree, p_lost, snv_option_kinds, snv_option_priors, tree_events
 
 
 # ---------------------------------------------------------------------- scoring
@@ -44,24 +60,77 @@ def _clip(p):
     return np.clip(p, 1e-12, 1 - 1e-12)
 
 
-def solve(bulk, tree, M, kappa=-1.0, eps=1.0, u_init=None):
+def _nlog_ext(t, tau):
+    """-log t continued below tau by its tangent at tau (fastppm-CN's read-error loss)."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.where(t >= tau, -np.log(t), -math.log(tau) - (t - tau) / tau)
+
+
+def read_counts_loss(q, nu):
+    """(loss of one variant read, loss of one reference read) at the VAFs q, so that an SNV with v variant reads
+    of d has the loss v A + (d - v) B: the binomial loss of q clipped to [1e-12, 1 - 1e-12] (nu = 0), or the
+    read-error loss of fastppm-CN (Instance::error_rate nu, tangent point nu): t = nu + (1 - 2 nu) q, A = phi(t),
+    B = phi(nu + (1 - 2 nu) (1 - q)), phi = -log continued below nu by its tangent, finite at every q."""
+    if nu > 0:
+        a = 1.0 - 2.0 * nu
+        return _nlog_ext(nu + a * q, nu), _nlog_ext(nu + a * (1.0 - q), nu)
+    q = _clip(q)
+    return -np.log(q), -np.log1p(-q)
+
+
+def resolve_error_rate(value, instance):
+    """nu from --read-error: a number in [0, 1/2), or 'auto' (the instance's noise.json, key error_rate, else 0)."""
+    if value == "auto":
+        from .data import load_noise
+        nu = float(load_noise(instance).get("error_rate", 0.0))
+    else:
+        nu = float(value)
+    if not 0.0 <= nu < 0.5:
+        raise ValueError(f"read-error rate must be in [0, 1/2), not {nu}")
+    return nu
+
+
+def merged_rows(seg, M):
+    """One row per (segment, multiplicities) in the order of first occurrence by SNV index:
+    (row of every SNV, segment and multiplicities of every row, number of SNVs of every row)."""
+    key, row_of = {}, np.empty(len(seg), dtype=np.int64)
+    for i, (s, m) in enumerate(zip(seg.tolist(), map(tuple, np.asarray(M).tolist()))):
+        row_of[i] = key.setdefault((s, m), len(key))
+    rows = list(key)
+    return (row_of, np.array([s for s, _ in rows], dtype=np.int32), np.array([m for _, m in rows], dtype=np.int32).reshape(len(rows), -1),
+            np.bincount(row_of, minlength=len(rows)).astype(float))
+
+
+def solve(bulk, tree, M, kappa=-1.0, eps=1.0, u_init=None, merge_rows=False, error_rate=0.0):
     """fastppm-CN on every sample, started from the usages u_init (P x k) if given. Returns
-    (loss, lower bound, u of shape P x k, converged)."""
+    (loss, lower bound, u of shape P x k, converged). merge_rows: the SNVs of one segment with the
+    same multiplicities are one row with their reads summed (the same loss as a function of the
+    frequencies: fastppm-CN leaves out the binomial coefficients; with error_rate nu > 0 the same holds for the
+    read-error loss). error_rate: the read-error rate nu of every SNV row (0: the binomial loss)."""
     S = bulk.num_segments
     st = tree.states(S)
     M = np.ascontiguousarray(M, dtype=np.int32)
     seg = np.ascontiguousarray(bulk.seg, dtype=np.int32)
+    V, D, cnt = bulk.v, bulk.d, None
+    if merge_rows:
+        row_of, seg, M, cnt = merged_rows(seg, M)
+        V = np.zeros((len(seg), bulk.num_samples))
+        D = np.zeros((len(seg), bulk.num_samples))
+        np.add.at(V, row_of, bulk.v)  # integer counts: exact sums
+        np.add.at(D, row_of, bulk.d)
+        cnt = cnt.tolist()
     L = lb = 0.0
     ok = True
     u = np.zeros((bulk.num_samples, tree.k))
     for p in range(bulk.num_samples):
         res = fastppm.regress_copy_number(
             parent=tree.parent, states=st, multiplicity=M, segment=seg,
-            variant=np.ascontiguousarray(bulk.v[:, p], dtype=np.int32),
-            total=np.ascontiguousarray(bulk.d[:, p], dtype=np.int32),
+            variant=np.ascontiguousarray(V[:, p], dtype=np.int32),
+            total=np.ascontiguousarray(D[:, p], dtype=np.int32), row_snvs=cnt,
             state_fractions=[[(x, y, float(m)) for (x, y), m in bulk.mu[p][s].items()] for s in range(S)],
             mean_copy_number=bulk.chat[p].tolist(), segment_weight=bulk.weight[p].tolist(),
-            kappa=kappa, eps=eps, initial_usages=None if u_init is None else np.asarray(u_init[p], dtype=float).tolist())
+            kappa=kappa, eps=eps, initial_usages=None if u_init is None else np.asarray(u_init[p], dtype=float).tolist(),
+            error_rate=[float(error_rate)] if error_rate > 0 else None)
         # calls of states that no clone has: fastppm-CN leaves them out, their error is mu^2
         missing = sum(bulk.weight[p, s] * m * m for s in range(S) for x, m in bulk.mu[p][s].items() if x not in set(st[s]))
         L += res["loss"] + missing
@@ -71,61 +140,237 @@ def solve(bulk, tree, M, kappa=-1.0, eps=1.0, u_init=None):
     return L, lb, u, ok
 
 
-def choose_multiplicities(bulk, tree, u, options):
-    """For every SNV, the allowed multiplicities (over the clones) that fit its reads best."""
+def choose_multiplicities(bulk, tree, u, options, omega=None, error_rate=0.0):
+    """For every SNV, the allowed multiplicities (over the clones) that fit its reads best:
+    the least SNV row loss (read_counts_loss with error_rate) in all samples, minus the log prior
+    of the multiplicities with the SNV birth weights omega[(c, s)] = (before, after) if given (MAP).
+    Returns (M, chosen), chosen[(c, s)] the index of the option of every SNV of the group."""
     M = np.zeros((len(bulk.seg), tree.k), dtype=int)
-    for (c, s), (idx, O) in options.items():
-        prob = _clip((O @ u.T) / bulk.chat[:, s][None, :])                        # options x samples
+    chosen = {}
+    for key, g in options.items():
+        (c, s), idx, O = key, g["idx"], g["O"]
         V, D = bulk.v[idx], bulk.d[idx]
-        nll = -(V @ np.log(prob).T + (D - V) @ np.log1p(-prob).T)                    # SNVs x options
-        M[idx] = O[np.argmin(nll, axis=1)]
-    return M
+        if error_rate > 0:
+            A, B = read_counts_loss((O @ u.T) / bulk.chat[:, s][None, :], error_rate)  # options x samples
+            nll = V @ A.T + (D - V) @ B.T                                                # SNVs x options
+        else:  # the binomial loss as before (bit for bit)
+            prob = _clip((O @ u.T) / bulk.chat[:, s][None, :])                        # options x samples
+            nll = -(V @ np.log(prob).T + (D - V) @ np.log1p(-prob).T)                    # SNVs x options
+        if omega is not None:
+            nll = nll + _neg_log_prior(g, omega[key])[None, :]
+        chosen[key] = np.argmin(nll, axis=1)
+        M[idx] = O[chosen[key]]
+    return M, chosen
 
 
-def score(bulk, tree, u0, rounds=3, kappa=-1.0, eps=1.0, M=None):
-    """Loss of a tree, alternating the multiplicities and the usages from usages u0
-    (P x k). With M given, the multiplicities are fixed. Returns dict(loss, lower, u, M)."""
+def _den(om, lost):
+    """sum_j omega_j (1 - P(lost | j)), P(lost | after) = 0: the prior mass of the present SNVs."""
+    return om[0] * (1.0 - lost) + om[1]
+
+
+def _neg_log_prior(g, om):
+    """-log prior(o) of every option o: (omega_before P(o | before) + omega_after P(o | after))
+    over sum_j omega_j (1 - P(lost | j)), the prior conditioned on the SNV being present."""
+    den = _den(om, g["lost"])
+    return np.array([-math.log((om[0] * pb + om[1] * pa) / den) for pb, pa in g["P"].tolist()])
+
+
+def _initial_omega(options):
+    """Uniform SNV birth weights where the edge changes the segment, else 'after' only."""
+    return {key: (0.5, 0.5) if g["event"] else (0.0, 1.0) for key, g in options.items()}
+
+
+def omega_objective(pb, pa, lost, x, alpha):
+    """F(x) = -sum_i log prior_i - alpha (log x + log(1 - x)) of one group, omega = (x, 1 - x),
+    for the chosen options' priors pb[i] = P(M_i | before), pa[i] = P(M_i | after)."""
+    om = (x, 1.0 - x)
+    den = _den(om, lost)
+    f = 0.0
+    for b, a in zip(pb, pa):
+        f -= math.log((om[0] * b + om[1] * a) / den)
+    return f - alpha * (math.log(om[0]) + math.log(om[1]))
+
+
+def omega_step(pb, pa, lost, x, alpha, steps=100, tol=1e-12):
+    """The SNV birth weight omega_before = x of one group that lowers omega_objective given the
+    chosen options (alpha > 0). Minorize-maximize from x: the responsibilities
+    r_i = x P_b(M_i) / (x P_b(M_i) + (1 - x) P_a(M_i)) bound -sum log(numerator) (EM), and the
+    tangent at x bounds the concave n log(1 - x P(lost | before)). The bound's minimizer solves
+    c y^2 - (c + N) y + B = 0 with B = sum r_i + alpha, N = n + 2 alpha, c = -n lost / (1 - x lost):
+    y = 2 B / ((c + N) + sqrt((c + N)^2 - 4 c B)) (B / N, the Dirichlet MAP of the
+    responsibilities, when lost = 0). Iterated while x moves by more than tol (at most `steps`);
+    every step lowers F, and the result is kept only if F did not increase in floating point."""
+    n = float(len(pb))
+    N = n + 2.0 * alpha
+    y = x
+    for _ in range(steps):
+        rb = 0.0
+        for b, a in zip(pb, pa):
+            rb += y * b / (y * b + (1.0 - y) * a)
+        c = -n * lost / (1.0 - y * lost)
+        B = rb + alpha
+        cn = c + N
+        y_next = 2.0 * B / (cn + math.sqrt(cn * cn - 4.0 * c * B))
+        moved = abs(y_next - y)
+        y = y_next
+        if moved <= tol:
+            break
+    return y if omega_objective(pb, pa, lost, y, alpha) <= omega_objective(pb, pa, lost, x, alpha) else x
+
+
+def _update_omega(options, chosen, omega, alpha):
+    """The SNV birth weights of every group with a change on its edge after an omega_step from
+    the current ones, given the chosen options."""
+    out = {}
+    for key, g in options.items():
+        if not g["event"]:
+            out[key] = (0.0, 1.0)
+            continue
+        P = g["P"][chosen[key]]
+        x = omega_step(P[:, 0].tolist(), P[:, 1].tolist(), g["lost"], omega[key][0], alpha)
+        out[key] = (x, 1.0 - x)
+    return out
+
+
+def _prior_term(bulk, options, chosen, omega, alpha):
+    """-sum_i log prior(M_i) - alpha sum log omega: the SNVs summed in index order, then the
+    Dirichlet terms in the order of (cluster, segment), as in the C++ core."""
+    nlp = np.zeros(len(bulk.seg))
+    for key, g in options.items():
+        nlp[g["idx"]] = _neg_log_prior(g, omega[key])[chosen[key]]
+    tot = 0.0
+    for x in nlp.tolist():
+        tot += x
+    for key in sorted(options):
+        if options[key]["event"]:
+            tot -= alpha * (math.log(omega[key][0]) + math.log(omega[key][1]))
+    return tot
+
+
+def snv_groups(bulk, tree):
+    """{(c, s): dict(idx, O, kinds, P, lost, event, truncated)} for every cluster c on the tree
+    and segment s with SNVs of c (see tree.snv_option_priors and tree.p_lost); None if a group
+    has no option."""
+    groups = getattr(bulk, "groups", None)
+    if groups is None:
+        groups = _groups(bulk)
     S = bulk.num_segments
-    if M is not None:
-        L, lb, u, ok = solve(bulk, tree, M, kappa, eps, u_init=u0)
-        return dict(loss=L, lower=lb, u=u, M=M, converged=ok)
-    st, ch = tree.states(S), tree.children()
+    st, ch, dbl = tree.states(S), tree.children(), tree.doubled()
     options = {}
     for w in range(1, tree.k):
         for c in tree.clusters[w]:
-            for s, idx in bulk.groups[c].items():
-                O = snv_options(st[s], ch, tree.parent, w, s in tree.cn[w])
+            for s, idx in groups[c].items():
+                ev = tree.changes(w, s, S)  # a copy-number event on s, or a doubling of a state other than (0, 0)
+                O, kinds, P, trunc = snv_option_priors(st[s], ch, tree.parent, w, ev, doubled=dbl)
                 if len(O) == 0:
-                    return dict(loss=np.inf, lower=np.inf, u=u0, M=None, converged=False)
-                options[(c, s)] = (idx, O)
-    u, prev = np.asarray(u0, dtype=float), None
+                    return None
+                options[(c, s)] = dict(idx=idx, O=O, kinds=kinds, P=P, lost=p_lost(st[s], tree.parent, w, ev, dbl),
+                                       event=ev, truncated=trunc)
+    return options
+
+
+def _groups(bulk):
+    groups = [{} for _ in range(bulk.cluster.max() + 1)]
+    for c in range(len(groups)):
+        idx = np.flatnonzero(bulk.cluster == c)
+        for s in np.unique(bulk.seg[idx]):
+            groups[c][int(s)] = idx[bulk.seg[idx] == s]
+    return groups
+
+
+def score(bulk, tree, u0, rounds=3, kappa=-1.0, eps=1.0, M=None, prior="copy", alpha=1.0, merge_rows=False, error_rate=0.0):
+    """Loss of a tree, alternating the multiplicities and the usages from usages u0
+    (P x k). With M given, the multiplicities are fixed (and the loss is that of fastppm-CN,
+    without the prior). Returns dict(loss, lower, u, M, prior, omega). merge_rows: as in solve()
+    (the C++ core's merge_rows). error_rate: the read-error rate nu of the SNV row loss, in the
+    choice of the multiplicities and in the solves (the C++ core's error_rate).
+
+    prior "copy": every SNV takes the MAP multiplicities (binomial NLL minus log prior on
+    mutated copy numbers, conditioned on the SNV being present), the SNV birth weights omega of
+    every (cluster, segment) whose edge changes the segment take an omega_step after each
+    choice, and the loss adds -sum_i log prior(M_i) - alpha sum log omega. prior "none": the
+    best fit alone."""
+    if M is not None:
+        L, lb, u, ok = solve(bulk, tree, M, kappa, eps, u_init=u0, merge_rows=merge_rows, error_rate=error_rate)
+        return dict(loss=L, lower=lb, u=u, M=M, converged=ok, prior=0.0, omega=None)
+    if prior not in ("copy", "none"):
+        raise ValueError(f"prior must be 'copy' or 'none', not {prior!r}")
+    options = snv_groups(bulk, tree)
+    if options is None:
+        return dict(loss=np.inf, lower=np.inf, u=u0, M=None, converged=False, prior=np.inf, omega=None)
+    use = prior == "copy"
+    omega = _initial_omega(options) if use else None
+    u, prev, pt = np.asarray(u0, dtype=float), None, 0.0
     for _ in range(rounds):
-        M = choose_multiplicities(bulk, tree, u, options)
+        M, chosen = choose_multiplicities(bulk, tree, u, options, omega, error_rate)
         if prev is not None and np.array_equal(M, prev):
             break
-        L, lb, u, ok = solve(bulk, tree, M, kappa, eps, u_init=u)  # warm start from the last usages
+        if use:
+            omega = _update_omega(options, chosen, omega, alpha)
+            pt = _prior_term(bulk, options, chosen, omega, alpha)
+        L, lb, u, ok = solve(bulk, tree, M, kappa, eps, u_init=u, merge_rows=merge_rows,
+                             error_rate=error_rate)  # warm start from the last usages
         prev = M
-    return dict(loss=L, lower=lb, u=u, M=M, converged=ok)
+    return dict(loss=L + pt, lower=lb + pt, u=u, M=M, converged=ok, prior=pt, omega=omega)
 
 
 # ----------------------------------------------------------------------- search
 
-def make_scorer(bulk, kappa=-1.0, eps=1.0, threads=8):
-    """The C++ scoring core (sapling.cn._core) for this input."""
+def make_scorer(bulk, kappa=-1.0, eps=1.0, threads=8, prior="copy", alpha=1.0, merge_rows=False, warm_state=False,
+                error_rate=0.0):
+    """The C++ scoring core (sapling.cn._core) for this input (prior, merge_rows and error_rate as in
+    score(); warm_state: see Search)."""
     return _core.Scorer(
         segment=bulk.seg, variant=bulk.v, total=bulk.d, cluster=bulk.cluster,
         calls=[[[(x, y, float(m)) for (x, y), m in bulk.mu[p][s].items()] for s in range(bulk.num_segments)]
                for p in range(bulk.num_samples)],
-        mean_copy_number=bulk.chat.tolist(), segment_weight=bulk.weight.tolist(), kappa=kappa, eps=eps, threads=threads)
+        mean_copy_number=bulk.chat.tolist(), segment_weight=bulk.weight.tolist(), kappa=kappa, eps=eps, threads=threads,
+        prior=prior, alpha=alpha, merge_rows=merge_rows, warm_state=warm_state, error_rate=float(error_rate))
 
 
 def _encode(tree):
-    return (tree.parent, [sorted(c) for c in tree.clusters], [[(s, b[0], b[1]) for s, b in x.items()] for x in tree.cn])
+    """(parent, clusters, copy-number events, doubling flags) of a tree, for the C++ core."""
+    return (tree.parent, [sorted(c) for c in tree.clusters], [[(s, b[0], b[1]) for s, b in x.items()] for x in tree.cn],
+            [int(x is not None) for x in tree.dbl])
 
 
 def all_events(bulk):
     return ([("c", c) for c in range(bulk.cluster.max() + 1)]
             + [("s", s, b) for s in range(bulk.num_segments) for b in bulk.cn_events(s)])
+
+
+def majority_states(bulk):
+    """{s: B} for every segment s whose majority state is not (1, 1). Each sample votes for its dominant state on s
+    (largest mu_{s,B}); the majority state has the most votes. Ties, within a sample and between votes, go to the
+    lower state by (a + b, a). One vote per sample keeps samples on different copy-number scales from adding up
+    fractions of different states."""
+    lower = lambda x: (x[0] + x[1], x[0])
+    out = {}
+    for s in range(bulk.num_segments):
+        votes = {}
+        for p in range(bulk.num_samples):
+            mu = bulk.mu[p][s]
+            if mu:
+                b = min(mu, key=lambda x: (-mu[x],) + lower(x))
+                votes[b] = votes.get(b, 0) + 1
+        if not votes:
+            continue
+        b = min(votes, key=lambda x: (-votes[x],) + lower(x))
+        if b != NORMAL:
+            out[s] = b
+    return out
+
+
+def start_tree(bulk, trunk="majority"):
+    """The tree the search starts from: the normal clone and one tumor clone that carries every SNV cluster;
+    with trunk "majority" the tumor clone also carries, for every segment, a copy-number event to its majority
+    state over the samples (majority_states), unless that state is (1, 1)."""
+    if trunk not in ("normal", "majority"):
+        raise ValueError(f"trunk must be 'normal' or 'majority', not {trunk!r}")
+    t = Tree.trunk(bulk.cluster.max() + 1)
+    if trunk == "majority":
+        t.cn[1] = majority_states(bulk)
+    return t
 
 
 def _dedupe(items, tree_of=lambda x: x[0]):
@@ -139,85 +384,522 @@ def _dedupe(items, tree_of=lambda x: x[0]):
 
 
 class Search:
-    def __init__(self, bulk, beam=10, workers=8, kappa=-1.0, eps=1.0, rounds=3, screen=3, log=print):
-        """Candidates are screened with one round of alternation; the best screen * beam of a
-        growth step (screen * 5 when polishing) are scored fully."""
+    def __init__(self, bulk, beam=10, workers=8, kappa=-1.0, eps=1.0, rounds=3, screen=3, log=print, prior="copy",
+                 alpha=1.0, reuse="off", reuse_top=3, move_filter="off", filter_alpha=0.05, reuse_scope="ancestors",
+                 merge="off", polish_growth="all", refill="off", merge_rows=False, screen_iterations=10, warm_state="off",
+                 kappa_reuse="off", batch_accept="off", error_rate=0.0, doubling="on", trunk="majority",
+                 growth_events="all", segment_step="off", prescreen_keep=50, prescreen_usage="expand", cluster_step="off",
+                 cluster_sweep="on", prescreen_clusters="off", prescreen_cluster_keep=50, option_cache="on",
+                 recurrence="off", segment_states="called"):
+        """Candidates are screened with one round of alternation and at most screen_iterations
+        iterations of fastppm-CN per sample; the best screen * beam of a growth step (screen * 5
+        when polishing) are scored fully.
+
+        merge_rows: fastppm-CN solves one row per (segment, chosen multiplicities), reads summed
+        (the same loss). warm_state "on": every solve of a tree after its first starts from the full
+        ADMM state of the previous one, and the full score of a screened candidate starts from the
+        state its screen ended in (not only its usages). kappa_reuse "on": screens take each
+        sample's penalty factor kappa from the tree they come from (growth: the beam tree extended;
+        polishing: the current tree of the sweep), from its last full score, instead of predicting
+        it; full scores always predict it. batch_accept "on": see polish. error_rate: the read-error
+        rate nu of the SNV row loss (0: the binomial loss; see score()).
+
+        doubling "on": growth may add a clone whose edge carries only a new doubling (a leaf or
+        splitting an edge), and polishing moves, adds and drops doublings like copy-number events
+        (tree.tree_events); validity (Tree.valid) keeps at most one doubling on any path. "off": no
+        doubling is added. trunk: the start tree (start_tree: "normal" or "majority").
+
+        growth_events "clusters": the new clone of a growth step carries an SNV cluster or a doubling (moved or
+        new), not a lone copy-number event; "all": also a copy-number event; "prescreen": every cluster and
+        doubling extension, and of the extensions whose new clone carries a lone copy-number event on s the best
+        prescreen_keep (per beam tree) by their gain in the segment loss L_s at the usages expand gives them
+        (_extensions; no other segment's loss changes there). prescreen_keep < 0: all of them (ranks recorded).
+        prescreen_usage: see _extensions. prescreen_clusters "on" (with "prescreen"): of the extensions whose new
+        clone carries a moved SNV cluster c, only the best prescreen_cluster_keep (per beam tree) by their gain in the
+        cluster loss L_c at fixed usages (Scorer.prescreen_cluster_extensions; only L_c changes there) are screened.
+        option_cache "on": the core caches the multiplicity option tables of the groups (cluster, segment) by what
+        they depend on (Scorer.set_option_cache; the same losses).
+
+        segment_step "on": copy-number events are placed by the segment step (segment_step()) instead of
+        single-event moves. cluster_step "on": clusters are placed by the cluster step (cluster_step()) instead of
+        single-cluster moves (cluster_sweep "on": they stay in the sweeps too). With either on, polishing alternates the fixed-u steps that are on to convergence
+        (fixed_u_steps) with one sweep of the remaining structural moves (clone moves; moves of doublings, and of
+        clusters or copy-number events whose step is off), and the kept trees of a growth step that are not
+        polished get the fixed-u steps alone.
+
+        reuse "on": polishing keeps the screened loss of every move (by its descriptor, see
+        moves.py) across sweeps and re-screens only part of them (see polish), with a cache of
+        scored trees within one polish, and the final polish is skipped when it would repeat the
+        last sweep of the tree's polish in growth. reuse_top: the moves re-screened by their kept
+        loss, as a multiple of the screen * 5 that are scored fully.
+        move_filter: the frequency filter of filter.py on polishing moves ("shadow": computed and
+        recorded, but every move is screened).
+
+        recurrence "on": a copy-number event (s, B) may lie on several edges (Tree.valid(recurrence=True); the C++
+        core's segment moves likewise). Supported with it on: full scoring, the fixed-u steps (segment_step,
+        cluster_step, fixed_u_steps) and the segment step under a budget of events (budget_step). Growth and
+        structural polishing raise NotImplementedError (their moves assume each event on one edge).
+
+        segment_states: the states the copy-number moves of the segment step (segment_step, and budget_step by
+        default) may set on segment s. "called": the called states bulk.cn_events(s) (not (1, 1)); "called+normal":
+        also (1, 1) when some sample's call on s has mu_(1,1) > 0; "wide" (budget_step only): also the state of every
+        clone on s ((1, 1) and states reached by a doubling, called or not). The budget step also lets moves set a
+        state already set by an event of s."""
         self.bulk, self.beam, self.screen, self.log = bulk, beam, screen, log
-        bulk.groups = [{} for _ in range(bulk.cluster.max() + 1)]
-        for c in range(len(bulk.groups)):
-            idx = np.flatnonzero(bulk.cluster == c)
-            for s in np.unique(bulk.seg[idx]):
-                bulk.groups[c][int(s)] = idx[bulk.seg[idx] == s]
+        bulk.groups = _groups(bulk)
         self.events = all_events(bulk)
+        if doubling not in ("off", "on"):
+            raise ValueError("doubling must be off/on")
+        self.doubling = doubling == "on"
+        self.trunk = trunk
+        if growth_events not in ("clusters", "all", "prescreen") or segment_step not in ("off", "on"):
+            raise ValueError("growth_events must be clusters/all/prescreen and segment_step off/on")
+        self.growth_events, self.segment_step_on = growth_events, segment_step == "on"
+        if cluster_step not in ("off", "on"):
+            raise ValueError("cluster_step must be off/on")
+        self.cluster_step_on = cluster_step == "on"
+        if cluster_sweep not in ("off", "on"):
+            raise ValueError("cluster_sweep must be off/on")
+        self.cluster_sweep = cluster_sweep == "on"
+        self.prescreen_keep = int(prescreen_keep)
+        if prescreen_usage not in ("expand", "grid"):
+            raise ValueError("prescreen_usage must be expand/grid")
+        self.prescreen_usage = prescreen_usage
+        if prescreen_clusters not in ("off", "on") or option_cache not in ("off", "on"):
+            raise ValueError("prescreen_clusters and option_cache must be off/on")
+        self.prescreen_clusters = prescreen_clusters == "on"
+        self.prescreen_cluster_keep = int(prescreen_cluster_keep)
+        self._prescreen_rank = {}  # Tree.key -> rank of its gain among its beam tree's copy-number extensions
+        # the copy-number states the segment step may add on each segment: the called states (as all_events)
+        self._add_states = [[tuple(b) for b in bulk.cn_events(s)] for s in range(bulk.num_segments)]
+        if segment_states not in ("called", "called+normal", "wide"):
+            raise ValueError("segment_states must be called, called+normal or wide")
+        self.segment_states = segment_states
+        # called+normal: (1, 1) added on the segments where some sample calls it
+        self._add_states_normal = [x + ([NORMAL] if any(bulk.mu[p][s].get(NORMAL, 0.0) > 0 for p in range(bulk.num_samples))
+                                         else []) for s, x in enumerate(self._add_states)]
         self.rounds = rounds
-        self.scorer = make_scorer(bulk, kappa, eps, threads=workers)
+        if warm_state not in ("off", "on") or kappa_reuse not in ("off", "on") or batch_accept not in ("off", "on"):
+            raise ValueError("warm_state, kappa_reuse and batch_accept must be off/on")
+        self.merge_rows, self.screen_iterations = bool(merge_rows), int(screen_iterations)
+        self.warm_state, self.kappa_reuse, self.batch_accept = warm_state == "on", kappa_reuse == "on", batch_accept == "on"
+        self.error_rate = float(error_rate)
+        self.scorer = make_scorer(bulk, kappa, eps, threads=workers, prior=prior, alpha=alpha, merge_rows=self.merge_rows,
+                                  warm_state=self.warm_state, error_rate=self.error_rate)
+        if hasattr(self.scorer, "set_option_cache"):
+            self.scorer.set_option_cache(option_cache == "on")
+        if recurrence not in ("off", "on"):
+            raise ValueError("recurrence must be off/on")
+        self.recurrence = recurrence == "on"
+        if self.recurrence:
+            self.scorer.set_recurrence(True)
+        self._kappa = {}  # Tree.key -> kappa of every sample in the tree's last full score (kappa_reuse)
         self.solves = 0
+        if reuse not in ("off", "on") or move_filter not in ("off", "shadow", "on"):
+            raise ValueError("reuse must be off/on and move_filter off/shadow/on")
+        self.reuse, self.reuse_top, self.move_filter, self.reuse_scope = reuse, reuse_top, move_filter, reuse_scope
+        self.merge = merge == "on"
+        if polish_growth not in ("all", "best", "none") and not (polish_growth.startswith("every:")
+                                                                 and polish_growth[6:].isdigit() and int(polish_growth[6:]) > 0):
+            raise ValueError("polish_growth must be all, best, every:m (m >= 1) or none")
+        self.polish_growth = polish_growth
+        if refill not in ("off", "polished", "unpolished"):
+            raise ValueError("refill must be off, polished or unpolished")
+        self.refill = refill
+        self.step_log = []  # per growth step: dict(k, distinct before refill, refill attempts, refills added)
+        self.ffilter = None
+        if move_filter != "off":
+            L, U, z, n = prevalence_bounds(bulk, filter_alpha)
+            self.ffilter = FrequencyFilter(L, U)
+            self.filter_level = dict(alpha=filter_alpha, z=z, limits=n)
+        self._cache, self._ctx, self._local_opt = None, "growth", {}
+        self.stats = dict(time={}, accepted={}, sweeps={}, cache_hits=0, dup_polish=[0, 0, 0.0], merged=0, screened=dict(new=0, touched=0, top=0, full=0),
+                          batch=dict(tried=0, kept=0, sweeps=0),
+                          prescreen=dict(cn=0, kept=0, seconds=0.0, winner_ranks=[], kept_ranks=[]),
+                          segment=dict(steps=0, passes=0, kept=0, fallback=0, fallback_kept=0, proposed=0, emptied=0,
+                                       seconds_pass=0.0, seconds_solve=0.0),
+                          cluster=dict(steps=0, passes=0, kept=0, fallback=0, fallback_kept=0, proposed=0, emptied=0,
+                                       seconds_pass=0.0, seconds_solve=0.0),
+                          budget=dict(steps=0, passes=0, kept=0, forced=0, fallback=0, fallback_kept=0, seconds_pass=0.0,
+                                      seconds_solve=0.0),
+                          filter=dict(checked=0, filtered=0, filtered_clone=0, filtered_event=0, current_violates=0,
+                                      filtered_in_top=0, filtered_below_lower=0, filtered_chosen=0, seconds=0.0,
+                                      best_filtered_rank=None, sweeps=[]))
 
-    def _map(self, cands, rounds=None, max_iterations=100000):
-        """(loss, lower bound, usages) of every (tree, initial usages)."""
-        self.solves += len(cands)
-        if not cands:
-            return []
-        loss, lower, u = self.scorer.score([_encode(t) for t, _ in cands],
-                                           [np.asarray(uu, dtype=float) for _, uu in cands], rounds or self.rounds,
-                                           max_iterations)
-        return list(zip(loss.tolist(), lower.tolist(), u))
+    def _map(self, cands, rounds=None, max_iterations=100000, states=None, kappa=None, keep_states=0):
+        """(loss, lower bound, usages, kappa, state) of every (tree, initial usages). Within a polish
+        with reuse on, a tree already scored with the same settings is taken from the cache.
+        states: per candidate None or the ADMM state (warm_state) to start from; kappa: per
+        candidate None or the kappa of every sample (kappa_reuse); keep_states: the states of the
+        best keep_states scored trees are returned (else None)."""
+        rounds = rounds or self.rounds
+        out, todo = [None] * len(cands), list(range(len(cands)))
+        if self._cache is not None:
+            keys = [(t.key(), rounds, max_iterations) for t, _ in cands]
+            todo = []
+            for i, kk in enumerate(keys):
+                if kk in self._cache:
+                    out[i] = self._cache[kk]
+                else:
+                    todo.append(i)
+            self.stats["cache_hits"] += len(cands) - len(todo)
+        self.solves += len(todo)
+        if not todo:
+            return out
+        t0 = time.time()
+        trees, us = [_encode(cands[i][0]) for i in todo], [np.asarray(cands[i][1], dtype=float) for i in todo]
+        if not (self.warm_state or self.kappa_reuse):
+            loss, lower, u = self.scorer.score(trees, us, rounds, max_iterations)
+            res = [(a, b, c, None, None) for a, b, c in zip(loss.tolist(), lower.tolist(), u)]
+        else:
+            d = self.scorer.score_ex(trees, us, rounds, max_iterations,
+                                     None if states is None or not self.warm_state else [states[i] for i in todo],
+                                     None if kappa is None or not self.kappa_reuse else [kappa[i] for i in todo],
+                                     keep_states if self.warm_state else 0, False)
+            res = list(zip(d["loss"].tolist(), d["lower"].tolist(), d["u"], list(d["kappa"]), d["states"]))
+        phase = "screen" if (rounds, max_iterations) == (1, self.screen_iterations) else "full"
+        tm = self.stats["time"].setdefault(f"{self._ctx} {phase}", [0, 0.0])
+        tm[0] += len(todo)
+        tm[1] += time.time() - t0
+        for i, r in zip(todo, res):
+            out[i] = r
+            if self._cache is not None:
+                self._cache[keys[i]] = r
+            if phase == "full" and self.kappa_reuse and r[3] is not None and np.all(np.isfinite(r[3])):
+                self._kappa[cands[i][0].key()] = r[3]
+        return out
 
-    def _screened(self, cands, keep):
-        """Score every candidate with one round of alternation and at most 10 iterations of
-        fastppm-CN per sample (its loss is that of feasible usages), then the best `keep` of
-        them fully. Returns the full results, the others marked infinite."""
-        cheap = self._map(cands, rounds=1, max_iterations=10)
-        top = np.argsort([r[0] for r in cheap])[:keep]
-        full = self._map([(cands[j][0], cheap[j][2]) for j in top])  # started from the screen's usages
+    def _screened(self, cands, keep, kappa=None):
+        """Score every candidate with one round of alternation and at most screen_iterations
+        iterations of fastppm-CN per sample (its loss is that of feasible usages), then the best
+        `keep` of them fully. Returns the full results, the others marked infinite. kappa: per
+        candidate, the kappa of its screen (kappa_reuse)."""
+        cheap = self._map(cands, rounds=1, max_iterations=self.screen_iterations, kappa=kappa, keep_states=keep)
+        order = np.argsort([r[0] for r in cheap])
+        top = order[:keep]
+        # started from the screen's usages (warm_state: from the screen's ADMM state)
+        full = self._map([(cands[j][0], cheap[j][2]) for j in top], states=[cheap[j][4] for j in top])
+        self._last_screen = (cheap, order, keep)
         out = [(np.inf, np.inf, None)] * len(cands)
         for j, r in zip(top, full):
             out[j] = r
         return out
 
-    def _new_clone_candidates(self, tree, u):
-        """Trees with one more clone, which carries one event moved or added to it."""
+    def events_of(self, tree):
+        """The events moved or added on `tree` (tree.tree_events): self.events, the doublings of the tree
+        and the copy-number events below each, and a new doubling if doubling is on."""
+        if not self.doubling and not tree.has_doubling:
+            return self.events
+        return tree_events(tree, self.events, self.doubling)
+
+    def _new_clone_candidates(self, tree, u, with_events=False):
+        """Trees with one more clone, which carries one event moved or added to it (growth_events "clusters": an
+        SNV cluster or a doubling only). with_events: (tree, usages, event) triples."""
+        if self.recurrence:
+            raise NotImplementedError("growth and structural moves with recurrence on are not supported")
         S, out = self.bulk.num_segments, []
-        for e in self.events:
+        node = tree.node_of() if tree.has_doubling else None
+        for e in self.events_of(tree):
+            if self.growth_events == "clusters" and e[0] not in ("c", "d"):
+                continue
             t_minus, u_minus, contracted = tree.remove(e, u)
             if contracted is not None:
                 continue  # e was the only event of its clone: moving it does not add a clone
-            out += t_minus.expand(e, u_minus, S, new_clone=True, existing=False)
+            # a copy-number event below doubling d that is not in the tree is added only below d
+            ext = t_minus.expand(e, u_minus, S, new_clone=True, existing=False, region_only=node is not None and e not in node)
+            out += [(x, uu, e) for x, uu in ext] if with_events else ext
         return out
+
+    GRID = (0.0, 0.25, 0.5, 0.75, 1.0)  # shares of the new clone in its parent's usage (prescreen_usage "grid")
+
+    def _extensions(self, tree, u):
+        """The extensions of a growth step from one beam tree: _new_clone_candidates, and with growth_events
+        "prescreen" only the best prescreen_keep of those whose new clone carries a lone copy-number event (s, B),
+        by the gain L_s(tree, u) - L_s(extension, its usages) of the segment loss at fixed usages (multiplicities
+        and omega fitted there): at the usages expand gives an extension (a leaf takes half of its parent's usage,
+        a clone splitting an edge 0) every other segment has the loss it has in the tree, so this gain is the
+        extension's whole gain at those usages. Extensions keep their order.
+
+        prescreen_usage "grid": the new clone w and its parent p share u_p + u_w (as at expand) in the proportions
+        alpha in GRID (every sample alike), which leaves every other segment's loss unchanged too; an extension's gain
+        is its best over alpha, and its screen starts from those usages.
+
+        The copy-number extensions are enumerated and pre-screened in the C++ core (Scorer.prescreen_extensions);
+        only those kept are built as trees. The same extensions, gains and order as _extensions_py."""
+        if self.recurrence:
+            raise NotImplementedError("growth and structural moves with recurrence on are not supported")
+        if self.growth_events != "prescreen":
+            return self._new_clone_candidates(tree, u)
+        t0 = time.time()
+        S = self.bulk.num_segments
+        node = tree.node_of()
+        dnode = {d: v for v, d in enumerate(tree.dbl) if d is not None}
+        evs = self.events_of(tree)
+        cn_items = []
+        for e in evs:
+            if e[0] != "s":
+                continue
+            frm = node.get(e, -1)
+            region = -2 if frm >= 0 or len(e) < 4 else dnode[e[3]]
+            cn_items.append((e[1], e[2][0], e[2][1], frm, region))
+        grid = self.prescreen_usage == "grid"
+        res = self.scorer.prescreen_extensions(_encode(tree), np.asarray(u, dtype=float), cn_items,
+                                               list(self.GRID) if grid else [], not grid, self.rounds) if cn_items else []
+        base = self.scorer.segment_losses(_encode(tree), np.asarray(u, dtype=float), self.rounds, None, None) if res else None
+        gain = np.array([base[cn_items[it][0]] - L for it, kind, p, v, L, a in res])
+        gain[~np.isfinite(gain)] = -np.inf
+        order = sorted(range(len(res)), key=lambda q: (-gain[q], q))
+        n = len(res) if self.prescreen_keep < 0 else self.prescreen_keep
+        rank = {q: r for r, q in enumerate(order)}
+        kept = sorted(order[:n])
+        by_item = {}
+        for q in kept:
+            by_item.setdefault(res[q][0], []).append(q)
+        by_cl = self._prescreen_cluster_extensions(tree, u, evs, grid) if self.prescreen_clusters else None
+        # build the kept extensions, in the order of _new_clone_candidates
+        out, it = [], 0
+        ncn = 0
+        for e in evs:
+            if e[0] != "s":
+                if self.growth_events == "clusters" and e[0] not in ("c", "d"):
+                    continue
+                t_minus, u_minus, contracted = tree.remove(e, u)
+                if contracted is not None:
+                    continue
+                if by_cl is not None and e[0] == "c":
+                    for kind, p, v, a in by_cl.get(e[1], []):
+                        x, uu = t_minus.expand_at(e, u_minus, ("leaf", p) if kind == 0 else ("split", p, v))
+                        if x is None or not x.valid(S):
+                            continue
+                        if a >= 0:
+                            w = x.k - 1
+                            tot = uu[:, p] + uu[:, w]
+                            uu[:, w], uu[:, p] = a * tot, (1.0 - a) * tot
+                        out.append((x, uu))
+                    continue
+                out += t_minus.expand(e, u_minus, S, new_clone=True, existing=False,
+                                      region_only=tree.has_doubling and e not in node)
+                continue
+            qs = by_item.get(it, [])
+            it += 1
+            if not qs:
+                continue
+            t_minus, u_minus, _ = tree.remove(e, u)
+            for q in qs:
+                _, kind, p, v, L, a = res[q]
+                x, uu = t_minus.expand_at(e, u_minus, ("leaf", p) if kind == 0 else ("split", p, v))
+                if a >= 0:
+                    w = x.k - 1
+                    tot = uu[:, p] + uu[:, w]
+                    uu[:, w], uu[:, p] = a * tot, (1.0 - a) * tot
+                self._prescreen_rank[x.key()] = rank[q]
+                out.append((x, uu))
+                ncn += 1
+        ps = self.stats["prescreen"]
+        ps["cn"] += len(res)
+        ps["kept"] += ncn
+        ps["seconds"] += time.time() - t0
+        return out
+
+    def _prescreen_cluster_extensions(self, tree, u, evs, grid):
+        """The cluster extensions kept by the cluster pre-screen (prescreen_clusters): {cluster: [(kind 0 leaf / 1
+        split, p, v, share (-1: expand)), ...]} of the best prescreen_cluster_keep extensions of `tree` whose new clone
+        carries a moved cluster, by the gain L_c(tree, u) - L_c(extension, its usages) of the cluster loss at fixed
+        usages (only L_c changes there: Scorer.prescreen_cluster_extensions), at the usages expand gives or the best
+        share of GRID (grid). Targets in the order of Tree.expand."""
+        t0 = time.time()
+        cls = [e[1] for e in evs if e[0] == "c"]
+        res = self.scorer.prescreen_cluster_extensions(_encode(tree), np.asarray(u, dtype=float), cls,
+                                                       list(self.GRID) if grid else [], not grid, self.rounds) if cls else []
+        out = {}
+        if res:
+            base = self.scorer.cluster_losses(_encode(tree), np.asarray(u, dtype=float), self.rounds, None, None)
+            gain = np.array([base[c] - L for c, kind, p, v, L, a in res])
+            gain[~np.isfinite(gain)] = -np.inf
+            order = sorted(range(len(res)), key=lambda q: (-gain[q], q))
+            n = len(res) if self.prescreen_cluster_keep < 0 else self.prescreen_cluster_keep
+            for q in sorted(order[:n]):
+                c, kind, p, v, L, a = res[q]
+                out.setdefault(c, []).append((kind, p, v, a))
+        ps = self.stats["prescreen"]
+        ps["clusters"] = ps.get("clusters", 0) + len(res)
+        ps["clusters_kept"] = ps.get("clusters_kept", 0) + sum(len(x) for x in out.values())
+        ps["seconds"] += time.time() - t0
+        return out
+
+    def _extensions_py(self, tree, u):
+        """_extensions with every extension built in Python (the reference of the C++ pre-screen)."""
+        if self.growth_events != "prescreen":
+            return self._new_clone_candidates(tree, u)
+        t0 = time.time()
+        items = self._new_clone_candidates(tree, u, with_events=True)
+        cn = [j for j, (_, _, e) in enumerate(items) if e[0] == "s"]
+        keep = set(range(len(items))) - set(cn)
+        if cn:
+            base = self.scorer.segment_losses(_encode(tree), np.asarray(u, dtype=float), self.rounds, None, None)
+            enc = [_encode(items[j][0]) for j in cn]
+            segs = [items[j][2][1] for j in cn]
+            if self.prescreen_usage == "expand":
+                L = self.scorer.segment_loss_batch(enc, [np.asarray(items[j][1], dtype=float) for j in cn], segs, self.rounds)
+            else:
+                us = []
+                for j in cn:
+                    x, uu, _ = items[j]
+                    w = x.k - 1
+                    p = x.parent[w]
+                    tot = uu[:, p] + uu[:, w]
+                    for a in self.GRID:
+                        v = np.array(uu, dtype=float)
+                        v[:, w], v[:, p] = a * tot, (1.0 - a) * tot
+                        us.append(v)
+                G = len(self.GRID)
+                La = self.scorer.segment_loss_batch([e for e in enc for _ in range(G)], us, [x for x in segs for _ in range(G)],
+                                                    self.rounds).reshape(len(cn), G)
+                La[~np.isfinite(La)] = np.inf
+                best = np.argmin(La, axis=1)
+                L = La[np.arange(len(cn)), best]
+                items = list(items)
+                for q, j in enumerate(cn):
+                    items[j] = (items[j][0], us[q * G + best[q]], items[j][2])
+            gain = np.array([base[x] for x in segs]) - L
+            gain[~np.isfinite(gain)] = -np.inf
+            order = sorted(range(len(cn)), key=lambda q: (-gain[q], q))
+            for r, q in enumerate(order):
+                self._prescreen_rank[items[cn[q]][0].key()] = r
+            n = len(cn) if self.prescreen_keep < 0 else self.prescreen_keep
+            keep |= {cn[q] for q in order[:n]}
+        ps = self.stats["prescreen"]
+        ps["cn"] += len(cn)
+        ps["kept"] += sum(1 for j in cn if j in keep)
+        ps["seconds"] += time.time() - t0
+        return [(x, uu) for j, (x, uu, _) in enumerate(items) if j in keep]
 
     def grow(self, k):
         """Beam search from 2 to k clones (the normal clone included). Returns the final beam
         as (tree, usages, loss, lower bound), best first. self.history gets the best tree of
         every step, as (tree, usages, loss, lower bound)."""
+        if self.recurrence:
+            raise NotImplementedError("growth with recurrence on is not supported")
         P = self.bulk.num_samples
-        t0 = Tree.trunk(self.bulk.cluster.max() + 1)
+        t0 = start_tree(self.bulk, self.trunk)
+        self._ctx = "growth"
         r = self._map([(t0, np.tile([0.2, 0.8], (P, 1)))])[0]
         beam = [(t0, r[2], r[0], r[1])]
         self.history = [beam[0]]
         start = time.time()
         for kk in range(3, k + 1):
             cands = []
+            self._prescreen_rank = {}
             for t, u, *_ in beam:
-                cands += self._new_clone_candidates(t, u)
+                ka = self._kappa.get(t.key())
+                cands += [(x, uu, ka) for x, uu in self._extensions(t, u)]
             cands = _dedupe(cands)
-            res = self._screened(cands, self.screen * self.beam)
+            kappa = [c[2] for c in cands]
+            cands = [(x, uu) for x, uu, _ in cands]
+            self._ctx = "growth"
+            res = self._screened(cands, self.screen * self.beam, kappa=kappa)
             ranked = sorted(zip(cands, res), key=lambda x: x[1][0])
             kept = [(t, r[2], r[0], r[1]) for (t, _), r in ranked[: self.beam] if np.isfinite(r[0])]
             if not kept:
                 raise RuntimeError(f"no valid tree with {kk} clones")
-            beam = [self.polish(t, u, loss, lower, log=False)[:4] for t, u, loss, lower in kept]
-            beam = sorted(_dedupe(beam), key=lambda b: b[2])
+            if self.growth_events == "prescreen":  # pre-screen ranks of the kept extensions with a copy-number event
+                pr = [self._prescreen_rank.get(t.key()) for t, *_ in kept]
+                self.stats["prescreen"]["winner_ranks"].append(pr[0])
+                self.stats["prescreen"]["kept_ranks"].append([x for x in pr if x is not None])
+            beam, seen, visited = [], set(), set()
+            n_pol = self._polished_at(kk, k, len(kept))
+            for i, (t, u, loss, lower) in enumerate(kept):
+                if i >= n_pol:  # kept unpolished, with its full score (with the segment step on: after it)
+                    if self.segment_step_on or self.cluster_step_on:
+                        t, u, loss, lower, _ = self.fixed_u_steps(t, u, loss, lower, where=f"{kk} clones, tree {i + 1}")
+                    beam.append((t, u, loss, lower))
+                    continue
+                tp = time.time()
+                r = self.polish(t, u, loss, lower, log=False, ctx="polish-grow", where=f"{kk} clones, tree {i + 1}",
+                                visited=visited if self.merge else None)
+                if r is None:  # merged into an earlier polish of this step
+                    self.stats["merged"] += 1
+                    continue
+                beam.append(r[:4])
+                # polishes that end on a tree an earlier polish of this step ended on (dropped below)
+                dup = beam[-1][0].key() in seen
+                seen.add(beam[-1][0].key())
+                self.stats["dup_polish"][0] += 1
+                self.stats["dup_polish"][1] += int(dup)
+                self.stats["dup_polish"][2] += (time.time() - tp) if dup else 0.0
+            beam = _dedupe(beam)
+            distinct, tries, added = len(beam), 0, 0
+            if self.refill != "off" and len(beam) < self.beam:
+                tries, added = self._refill(beam, cands, ranked, len(kept), kk, visited,
+                                            polish=self.refill == "polished" and n_pol == len(kept))
+            beam = sorted(beam, key=lambda b: b[2])
+            self.step_log.append(dict(k=kk, distinct=distinct, tries=tries, added=added))
             self.history.append(beam[0])
             if self.log:
-                self.log(f"  {kk} clones: {len(cands)} candidates, best {beam[0][2]:.1f}, {time.time() - start:.1f}s")
+                ref = f", refill {added} of {tries} tried" if self.refill != "off" and distinct < self.beam else ""
+                self.log(f"  {kk} clones: {len(cands)} candidates, {n_pol} of {len(kept)} kept trees polished, "
+                         f"{distinct} distinct{ref}, best {beam[0][2]:.1f}, {time.time() - start:.1f}s")
         return beam
+
+    def _refill(self, beam, cands, ranked, n_kept, kk, visited, polish):
+        """Fill `beam` (distinct trees, changed in place) up to self.beam trees from the step's
+        extensions not used yet: first the fully scored ones by their full loss, then the next ones
+        by screen rank, fully scored a few at a time. With polish, each is polished (merge applies:
+        one that merges, or ends on a tree already in the beam, is dropped). At most screen * beam
+        extensions are tried. Returns (tried, added)."""
+        keys = {b[0].key() for b in beam}
+        cap = self.screen * self.beam
+        pool = [(t, r[2], r[0], r[1]) for (t, _), r in ranked[n_kept:] if np.isfinite(r[0])]
+        cheap, order, keep = self._last_screen
+        rest = [j for j in order[keep:].tolist() if np.isfinite(cheap[j][0])]
+        tried = added = 0
+        while len(beam) < self.beam and tried < cap:
+            if not pool:
+                if not rest:
+                    break
+                nxt, rest = rest[:self.beam], rest[self.beam:]
+                self._ctx = "growth"
+                full = self._map([(cands[j][0], cheap[j][2]) for j in nxt], states=[cheap[j][4] for j in nxt])
+                pool = sorted([(cands[j][0], r[2], r[0], r[1]) for j, r in zip(nxt, full) if np.isfinite(r[0])],
+                              key=lambda x: x[2])
+                continue
+            t, u, loss, lower = pool.pop(0)
+            tried += 1
+            if t.key() in keys:
+                continue
+            if polish:
+                r = self.polish(t, u, loss, lower, log=False, ctx="polish-grow", where=f"{kk} clones, refill {tried}",
+                                visited=visited if self.merge else None)
+                if r is None:
+                    self.stats["merged"] += 1
+                    continue
+                t, u, loss, lower = r[:4]
+                if t.key() in keys:
+                    continue
+            beam.append((t, u, loss, lower))
+            keys.add(t.key())
+            added += 1
+        return tried, added
+
+    def _polished_at(self, kk, k, n):
+        """How many of the n kept trees (best first) of the step to kk clones are polished:
+        all, the best only, all every m steps (kk - 2 a multiple of m) and at the last step, or none."""
+        pg = self.polish_growth
+        if pg == "all":
+            return n
+        if pg == "best":
+            return min(1, n)
+        if pg == "none":
+            return 0
+        m = int(pg[6:])
+        return n if (kk - 2) % m == 0 or kk == k else 0
 
     # ------------------------------------------------------------- polishing
 
     def _ok(self, tree):
         """Lost alleles stay lost, and every copy-number event changes the state of its clone."""
         S = self.bulk.num_segments
-        if not tree.valid(S):
+        if not tree.valid(S, recurrence=self.recurrence):
             return False
         st = tree.states(S)
         return all(st[s][tree.parent[v]] != b for v in range(1, tree.k) for s, b in tree.cn[v].items())
@@ -228,73 +910,586 @@ class Search:
         (b) remove a clone (its children attach to its parent) and put everything on its edge on
             a new clone, as a leaf or splitting an edge;
         (c) swap everything on the edges of two clones."""
-        k, out = tree.k, []
-        below = [None] * k
-        for v in reversed(tree.preorder()):
-            below[v] = {v}.union(*(below[c] for c in tree.children()[v])) if tree.children()[v] else {v}
-        for v in range(1, k):                                                    # (a)
-            for p in range(k):
-                if p != tree.parent[v] and p not in below[v]:
-                    par = list(tree.parent)
-                    par[v] = p
-                    out.append((Tree(par, tree.clusters, tree.cn), np.array(u)))
-        for v in range(1, k):                                                    # (b)
-            keep = [w for w in range(k) if w != v]
-            new = {w: j for j, w in enumerate(keep)}
-            pv = tree.parent[v]
-            par = [-1 if tree.parent[w] < 0 else new[pv if tree.parent[w] == v else tree.parent[w]] for w in keep]
-            uu = np.array(u)
-            uu[..., pv] += uu[..., v]
-            uu = uu[..., keep]
-            base = Tree(par, [tree.clusters[w] for w in keep], [tree.cn[w] for w in keep])
-            ch = base.children()
-            for p in range(base.k):
-                for c in [None] + ch[p]:
-                    if p == new[pv] and (c is None and not tree.children()[v]):
-                        continue  # puts v back where it was
-                    t = Tree(base.parent + [p], base.clusters + [tree.clusters[v]], base.cn + [tree.cn[v]])
-                    if c is not None:
-                        t.parent[c] = base.k
-                    out.append((t, np.append(uu, np.zeros_like(uu[..., :1]), axis=-1)))
-        for v in range(1, k):                                                    # (c)
-            for w in range(v + 1, k):
-                cl, cn = list(tree.clusters), list(tree.cn)
-                cl[v], cl[w], cn[v], cn[w] = cl[w], cl[v], cn[w], cn[v]
-                out.append((Tree(tree.parent, cl, cn), np.array(u)))
-        return out
+        if self.recurrence:
+            raise NotImplementedError("growth and structural moves with recurrence on are not supported")
+        return [(t, uu) for _, t, uu, _ in mv.clone_moves(tree, u)]
 
     def _event_moves(self, tree, u):
         """Trees with the same number of clones, from moving one event (or dropping a
         copy-number event)."""
-        S, out = self.bulk.num_segments, []
-        node = tree.node_of()
-        for e in self.events:
-            t_minus, u_minus, _ = tree.remove(e, u)
-            out += [(t2, u2) for t2, u2 in t_minus.expand(e, u_minus, S) if t2.k == tree.k]
-            if e[0] == "s" and e in node and t_minus.k == tree.k:
-                out.append((t_minus, u_minus))
-        return out
+        if self.recurrence:
+            raise NotImplementedError("growth and structural moves with recurrence on are not supported")
+        return [(t, uu) for _, t, uu, _ in mv.event_moves(tree, u, self.events_of(tree), self.bulk.num_segments)]
 
-    def polish(self, tree, u, loss, lower, max_sweeps=50, log=True):
+    def _polish_moves(self, tree, u):
+        """(tree, usages, kind, descriptor, involved labels) of every valid move, without repeats. With the segment
+        step on, the single-event moves are those of clusters and doublings only (the segment step places the
+        copy-number events)."""
+        if self.recurrence:
+            raise NotImplementedError("structural moves with recurrence on are not supported")
+        S = self.bulk.num_segments
+        events = self.events_of(tree)
+        if self.segment_step_on:
+            events = [e for e in events if e[0] != "s"]
+        if self.cluster_step_on and not self.cluster_sweep:
+            events = [e for e in events if e[0] != "c"]
+        cands = [(t, uu, "clone", d, inv) for d, t, uu, inv in mv.clone_moves(tree, u)]
+        cands += [(t, uu, "event", d, inv) for d, t, uu, inv in mv.event_moves(tree, u, events, S)]
+        return [c for c in _dedupe(cands) if c[0].key() != tree.key() and self._ok(c[0])]
+
+    def polish(self, tree, u, loss, lower, max_sweeps=50, log=True, ctx="polish-final", where="", visited=None):
         """Apply the best of all clone moves and single-event moves while its loss is below
         the lower bound of the current tree (so the move certainly lowers the minimum of
-        fastppm-CN, for the chosen multiplicities). Returns (tree, u, loss, lower, moves)."""
-        moves = []
-        for sweep in range(max_sweeps):
+        fastppm-CN, for the chosen multiplicities), at most max_sweeps moves. Returns
+        (tree, u, loss, lower, moves).
+
+        A sweep screens moves and scores the best screen * 5 of the screened ones fully. Without
+        reuse every sweep screens every move. With reuse, the first sweep screens every move and
+        keeps each move's screened loss minus the loss of the current tree; after a move m is
+        applied, the next sweep screens the moves not seen before, the moves that involve a
+        clone m changed or an ancestor of one (moves.affected), and the best reuse_top * screen * 5
+        of the others by their kept difference. A sweep of part of the moves that finds no move
+        is followed by a sweep of every move, so polishing stops only when a sweep of every move
+        finds none (a local optimum for all moves, as without reuse).
+        The frequency filter ("on") leaves out the moves whose tree fails it, when the current
+        tree passes it (filter.py).
+        With batch_accept, a sweep that applies a move also applies its other fully scored moves
+        below the lower bound that involve other clones and events, each confirmed by a full score
+        (_batch).
+
+        With `visited` (a set of tree keys, shared by the polishes of one growth step), the polish
+        stops and returns None when its current tree is one an earlier polish of the step went
+        through: from there it would most likely end where that polish ended, a tree the beam
+        has already. The keys of its own current trees are added to `visited` at the end."""
+        if self.recurrence:
+            raise NotImplementedError("structural polishing with recurrence on is not supported")
+        S, keep, reuse = self.bulk.num_segments, self.screen * 5, self.reuse == "on"
+        n_top = self.reuse_top * keep
+        self._ctx = ctx
+        if reuse:
+            self._cache = {}
+        done, store, full_next, prev, converged, sweep = [], {}, True, None, False, 0
+        trail = []
+        fs = self.stats["filter"]
+        seg_key = None  # the tree the last fixed-u steps ended on
+        while sum(d not in ("segment", "cluster") for d in done) < max_sweeps:
+            if (self.segment_step_on or self.cluster_step_on) and tree.key() != seg_key:
+                tree, u, loss, lower, steps = self.fixed_u_steps(tree, u, loss, lower, where=where, log=log)
+                done += steps
+                seg_key = tree.key()
+            if visited is not None and (not trail or trail[-1] != tree.key()):
+                if tree.key() in visited:
+                    if self.log:
+                        self.log(f"    {where}: merged into an earlier polish after {len(done)} moves")
+                    self._cache = None
+                    visited.update(trail)
+                    return None
+                trail.append(tree.key())
+            sweep += 1
             t0 = time.time()
-            cands = [(t, uu, "clone") for t, uu in self._clone_moves(tree, u)]
-            cands += [(t, uu, "event") for t, uu in self._event_moves(tree, u)]
-            cands = [c for c in _dedupe(cands) if c[0].key() != tree.key() and self._ok(c[0])]
-            res = self._screened([(t, uu) for t, uu, _ in cands], self.screen * 5)
-            j = int(np.argmin([r[0] for r in res]))
-            if self.log and log:
-                self.log(f"  polish sweep {sweep + 1}: {len(cands)} trees, best {res[j][0]:.1f} "
-                         f"({res[j][0] - loss:+.1f}, {cands[j][2]} move), {time.time() - t0:.1f}s")
-            if res[j][0] >= lower:
+            cands = self._polish_moves(tree, u)
+            flt, ex0 = np.zeros(len(cands), dtype=bool), 0.0
+            if self.ffilter is not None and cands:
+                tf = time.time()
+                ex0 = self.ffilter.check([tree])[0]
+                fs["current_violates"] += int(ex0 > 0)
+                if ex0 == 0:  # a current tree that fails the checks is still too coarse for them
+                    flt = self.ffilter.check([c[0] for c in cands]) > 0
+                fs["seconds"] += time.time() - tf
+                fs["checked"] += len(cands)
+                fs["filtered"] += int(flt.sum())
+                fs["filtered_clone"] += sum(1 for c, f in zip(cands, flt) if f and c[2] == "clone")
+                fs["filtered_event"] += sum(1 for c, f in zip(cands, flt) if f and c[2] == "event")
+            idx = [i for i in range(len(cands)) if not (self.move_filter == "on" and flt[i])]
+            partial = reuse and not full_next
+            info = ""
+            if partial:
+                A = mv.affected(prev, tree, S, ancestors=self.reuse_scope == "ancestors")
+                must, rest, n_new = [], [], 0
+                for i in idx:
+                    d = cands[i][3]
+                    if d not in store:
+                        must.append(i)
+                        n_new += 1
+                    elif cands[i][4] & A:
+                        must.append(i)
+                    else:
+                        rest.append(i)
+                rest.sort(key=lambda i: store[cands[i][3]])
+                chosen = set(must) | set(rest[:n_top])
+                sel = [i for i in idx if i in chosen]
+                sc = self.stats["screened"]
+                sc["new"] += n_new
+                sc["touched"] += len(must) - n_new
+                sc["top"] += min(n_top, len(rest))
+                info = f" (new {n_new}, touched {len(must) - n_new}, by kept loss {min(n_top, len(rest))})"
+            else:
+                sel = idx
+                if reuse:
+                    self.stats["screened"]["full"] += len(sel)
+            ka = self._kappa.get(tree.key()) if self.kappa_reuse else None
+            cheap = self._map([(cands[i][0], cands[i][1]) for i in sel], rounds=1, max_iterations=self.screen_iterations,
+                              kappa=[ka] * len(sel), keep_states=keep)
+            if reuse:
+                for i, r in zip(sel, cheap):
+                    store[cands[i][3]] = r[0] - loss
+            order = np.argsort([r[0] for r in cheap])[:keep]
+            # started from the screen's usages (warm_state: from the screen's ADMM state)
+            full = self._map([(cands[sel[j]][0], cheap[j][2]) for j in order], states=[cheap[j][4] for j in order])
+            res = {sel[j]: r for j, r in zip(order, full)}
+            if not res:
+                converged = True
                 break
+            j = min(res, key=lambda i: (res[i][0], i))
+            if self.move_filter == "shadow":
+                self._shadow(cands, flt, sel, cheap, res, j, lower, where, sweep, ex0)
+            accept = res[j][0] < lower
+            self.stats["sweeps"][ctx] = self.stats["sweeps"].get(ctx, 0) + 1
+            if self.log:
+                filt = f", filtered {int(flt.sum())}" if self.ffilter is not None else ""
+                head = f"  polish sweep {sweep}" if log else f"    {where} sweep {sweep}"
+                self.log(f"{head}: {len(cands)} trees, screened {len(sel)}{info}{filt}, best {res[j][0]:.1f} "
+                         f"({res[j][0] - loss:+.1f}, {cands[j][2]} move){' accepted' if accept else ''}, "
+                         f"{time.time() - t0:.1f}s")
+            if not accept:
+                if partial:
+                    full_next = True
+                    continue
+                converged = True
+                break
+            prev, prev_lower = tree, lower
             tree, u, loss, lower = cands[j][0], res[j][2], res[j][0], res[j][1]
-            moves.append(cands[j][2])
-        return tree, u, loss, lower, moves
+            done.append(cands[j][2])
+            self.stats["accepted"][ctx] = self.stats["accepted"].get(ctx, 0) + 1
+            if self.batch_accept:
+                tree, u, loss, lower = self._batch(cands, res, j, prev_lower, tree, u, loss, lower, done, ctx, where, log)
+            full_next = False
+        self._cache = None
+        if visited is not None:
+            visited.update(trail)
+        if converged and reuse:
+            self._local_opt[tree.key()] = np.array(u)
+        return tree, u, loss, lower, done
+
+    # ------------------------------------------------------------ fixed-u steps: segment step, cluster step
+
+    def _with_segments(self, tree, change):
+        """Copy of the tree with the copy-number events of every segment s in `change` replaced by change[s]
+        (a list of (clone, x, y))."""
+        t = tree.copy()
+        for s, evs in change.items():
+            for v in range(t.k):
+                t.cn[v].pop(s, None)
+            for w, x, y in evs:
+                t.cn[w][s] = (x, y)
+        return t
+
+    def _with_clusters(self, tree, change):
+        """Copy of the tree with every cluster c in `change` moved from clone change[c][0] to clone change[c][1]."""
+        t = tree.copy()
+        for c, (v, w) in change.items():
+            t.clusters[v].discard(c)
+            t.clusters[w].add(c)
+        return t
+
+    @staticmethod
+    def _empty(t):
+        return [v for v in range(1, t.k) if not t.clusters[v] and not t.cn[v] and t.dbl[v] is None]
+
+    def _fixed_u_step(self, name, tree, u, loss, lower, propose, build, removes, where, log):
+        """Passes of a fixed-u step until one changes nothing. propose(tree, u) gives {key: (gain at u, change)},
+        changes of independent parts of the tree (segments, clusters); build(tree, {key: change}) applies them;
+        removes(tree, key, change, v) whether the change takes an event off clone v. All changes are applied
+        together (a clone left without events takes back the events of the change of least gain that removed one,
+        until none is empty) and the tree is scored fully from u; it is kept if its loss is below the current
+        loss; if not, the changes are applied one at a time in order of their gain at u, each kept if the full
+        loss falls. Returns (tree, u, loss, lower, passes that changed the tree)."""
+        st = self.stats[name]
+        st["steps"] += 1
+        kept = 0
+        head = f"  {name}" if log and not where else f"    {where} {name}"
+        while True:
+            t0 = time.time()
+            prop = propose(tree, u)
+            st["passes"] += 1
+            st["seconds_pass"] += time.time() - t0
+            if not prop:
+                break
+            change = {k: c for k, (g, c) in prop.items()}
+            gain = {k: g for k, (g, c) in prop.items()}
+            st["proposed"] += len(change)
+            emptied = 0
+            while True:
+                t2 = build(tree, change)
+                empty = self._empty(t2)
+                if not empty:
+                    break
+                key = min((k for k in change if removes(tree, k, change[k], empty[0])), key=lambda k: (gain[k], k))
+                del change[key]
+                emptied += 1
+            st["emptied"] += emptied
+            if not change:
+                break
+            t1 = time.time()
+            r = self._map([(t2, u)])[0] if self._ok(t2) else None
+            n_kept = 0
+            if r is not None and r[0] < loss:
+                tree, u, loss, lower = t2, r[2], r[0], r[1]
+                n_kept = len(change)
+                st["kept"] += 1
+                how = "all kept"
+            else:  # one change at a time, by gain at u
+                st["fallback"] += 1
+                for key in sorted(change, key=lambda k: (-gain[k], k)):
+                    t3 = build(tree, {key: change[key]})
+                    if self._empty(t3) or not self._ok(t3):
+                        continue
+                    r3 = self._map([(t3, u)])[0]
+                    if r3[0] < loss:
+                        tree, u, loss, lower = t3, r3[2], r3[0], r3[1]
+                        n_kept += 1
+                st["fallback_kept"] += n_kept
+                how = f"together {r[0] if r is not None else float('inf'):.1f}, not lower; one at a time kept {n_kept}"
+            st["seconds_solve"] += time.time() - t1
+            if self.log:
+                self.log(f"{head} pass: {len(change)} {'segments' if name == 'segment' else 'clusters'} changed (gain at u "
+                         f"{sum(gain[k] for k in change):.1f}{f', {emptied} reverted for an empty clone' if emptied else ''}), "
+                         f"{how}, loss {loss:.1f}, {time.time() - t0:.1f}s")
+            if n_kept == 0:
+                break
+            kept += 1
+        return tree, u, loss, lower, kept
+
+    def segment_step(self, tree, u, loss, lower, where="", log=True):
+        """The segment step to convergence: copy-number events placed per segment at fixed usages.
+
+        A pass computes, in the C++ core at the usages u of the current tree, for every segment s independently,
+        the moves of the copy-number events of s (move one to another clone, drop one, change its state, add a
+        called state not in the tree), each applied while it lowers the segment loss L_s at u (Scorer.segment_pass;
+        the loss at u is the sum of L_s over s); the segments' changes are then applied as _fixed_u_step says.
+        Returns (tree, u, loss, lower, passes that changed the tree).
+
+        At u, the multiplicities and the SNV birth weights omega of the groups (c, s) of every candidate are fitted
+        as a full score fits them (omega from the uniform start: a moved event changes which groups have two SNV
+        birth positions); kappa does not enter the loss at u, and the full scores predict it as always."""
+        if self.segment_states == "wide":
+            raise NotImplementedError("segment_step with segment_states wide is not supported (budget_step only)")
+
+        def propose(t, uu):
+            res = self.scorer.segment_pass(_encode(t), np.asarray(uu, dtype=float), self._states_for(self.segment_states),
+                                           self.rounds, 1000)
+            return {s: (base - best, evs) for s, base, best, m, evs in res if m > 0}
+        return self._fixed_u_step("segment", tree, u, loss, lower, propose, self._with_segments,
+                                  lambda t, s, ch, v: s in t.cn[v], where, log)
+
+    def cluster_step(self, tree, u, loss, lower, where="", log=True):
+        """The cluster step to convergence: SNV clusters placed at fixed usages. Moving cluster c changes only
+        the loss L_c of its SNVs at u (rows and prior; Scorer.cluster_pass, in parallel over the clusters): every
+        cluster's best other clone by L_c, if its clone keeps another event; the clusters' moves are then applied
+        as _fixed_u_step says (conflicts that would empty a clone: the move of least gain is undone).
+        Multiplicities and omega at u as in segment_step."""
+        def propose(t, uu):
+            res = self.scorer.cluster_pass(_encode(t), np.asarray(uu, dtype=float), self.rounds)
+            return {c: (base - best, (v, w)) for c, v, base, best, w in res if w >= 0}
+        return self._fixed_u_step("cluster", tree, u, loss, lower, propose, self._with_clusters,
+                                  lambda t, c, ch, v: ch[0] == v, where, log)
+
+    def fixed_u_steps(self, tree, u, loss, lower, where="", log=True):
+        """The segment step and the cluster step (those that are on), alternated until neither changes the tree.
+        Returns (tree, u, loss, lower, names of the kept passes)."""
+        done = []
+        while True:
+            changed = False
+            for name, on, step in (("segment", self.segment_step_on, self.segment_step),
+                                   ("cluster", self.cluster_step_on, self.cluster_step)):
+                if not on:
+                    continue
+                tree, u, loss, lower, kept = step(tree, u, loss, lower, where=where, log=log)
+                done += [name] * kept
+                changed |= kept > 0
+            if not changed or not (self.segment_step_on and self.cluster_step_on):
+                break
+        return tree, u, loss, lower, done
+
+    @staticmethod
+    def _budget_allocate(res, N, E, tol=1e-9):
+        """Allocate the count-changing moves of a budget pass (Scorer.segment_budget_pass results `res`) across the
+        segments, for a tree with N events and budget E. Every segment takes its count-neutral moves. A segment then
+        takes a prefix of its add sequence or of its removal sequence (never both); marginal gains and costs are those
+        of the sequences at fixed u. In order:
+          A. removals, cheapest next step first, while the tree has more than E events or the step lowers L_s;
+          B. below E, adds, largest next gain first, while the gain is positive and the tree has fewer than E events;
+          C. at E, swaps: the largest next add gain g and the cheapest next removal cost c, in two different
+             segments, both taken while g > c; one swap at a time, A and B again after each.
+        Returns ({s: (gain at u, events [(clone, x, y)], change of the count)}, units, events after): units are the
+        lists of segments whose changes go together (a swap's two segments; every other segment alone)."""
+        seg = {r[0]: r for r in res}
+        mode, taken = {}, {s: 0 for s in seg}
+
+        def L_at(s):
+            r = seg[s]
+            j = taken[s]
+            if j == 0:
+                return r[2]
+            return (r[5] if mode[s] == "add" else r[6])[j - 1][0]
+
+        def nxt(s, kind):
+            if mode.get(s, kind) != kind:
+                return None
+            seq = seg[s][5] if kind == "add" else seg[s][6]
+            j = taken[s]
+            if j >= len(seq) or not np.isfinite(seq[j][0]):
+                return None
+            d = L_at(s) - seq[j][0]
+            return d if kind == "add" else -d  # add: gain; removal: cost
+
+        def best(kind, skip=None):
+            out = None
+            for s in seg:
+                if s == skip:
+                    continue
+                x = nxt(s, kind)
+                if x is None:
+                    continue
+                if out is None or (x > out[0] if kind == "add" else x < out[0]):
+                    out = (x, s)
+            return out
+
+        def take(s, kind):
+            mode[s] = kind
+            taken[s] += 1
+
+        count, swaps = N, []
+        while True:
+            while True:  # A
+                b = best("rm")
+                if b is None or not (count > E or b[0] < -tol):
+                    break
+                take(b[1], "rm")
+                count -= 1
+            while count < E:  # B
+                b = best("add")
+                if b is None or b[0] <= tol:
+                    break
+                take(b[1], "add")
+                count += 1
+            if count != E:  # C, one swap at a time (then A and B again: a sequence's next step may gain)
+                break
+            a, r = best("add"), best("rm")
+            if a is None or r is None:
+                break
+            if a[1] == r[1]:
+                r2, a2 = best("rm", skip=a[1]), best("add", skip=r[1])
+                opts = [x for x in ((a, r2), (a2, r)) if x[0] is not None and x[1] is not None]
+                if not opts:
+                    break
+                a, r = max(opts, key=lambda x: x[0][0] - x[1][0])
+            if a[0] - r[0] <= tol:
+                break
+            take(a[1], "add")
+            take(r[1], "rm")
+            swaps.append((a[1], r[1]))
+        plan = {}
+        for s, r in seg.items():
+            j = taken[s]
+            if j == 0:
+                if r[3] > 0:
+                    plan[s] = (r[1] - r[2], list(r[4]), 0)
+                continue
+            seq = r[5] if mode[s] == "add" else r[6]
+            plan[s] = (r[1] - seq[j - 1][0], list(seq[j - 1][2]), j if mode[s] == "add" else -j)
+        paired = {x for p in swaps for x in p}
+        units = [list(p) for p in swaps if p[0] in plan and p[1] in plan] + [[s] for s in plan if s not in paired]
+        return plan, units, count
+
+    def _states_for(self, states):
+        """The add_states lists of the segment moves for a segment_states value (see Search)."""
+        if states == "called+normal":
+            return self._add_states_normal
+        if states in ("called", "wide"):
+            return self._add_states
+        raise ValueError(f"states must be called, called+normal or wide, not {states!r}")
+
+    def budget_step(self, tree, u, loss, lower, E, m=3, max_passes=100, add_seq=3, rm_seq=None, max_moves=1000,
+                    fallback_max=40, states=None, where="", log=True):
+        """The segment step under a budget of E events (every (edge, segment) copy-number event and every doubling
+        count 1; Tree.num_events), copy-number events only (clusters, doublings and the topology stay).
+
+        A pass computes, at the usages u of the current tree and for every segment s independently, the count-neutral
+        moves to convergence and from there a greedy add sequence (new states, and parallel events (s, B) of a state
+        already on s, pre-screened by the state-fraction term to the best m per add) and a greedy removal sequence
+        (drops, merges at the lowest common ancestor) (Scorer.segment_budget_pass); _budget_allocate chooses the
+        changes. Acceptance after re-solving the usages (a full score from u):
+          - forced pass (the current tree has more than E events): the changes are kept whatever the loss;
+          - otherwise: all changes together are kept if the loss falls; if not, the units (a swap's two segments, or
+            one segment) are applied one at a time in order of their gain at u (at most fallback_max), each kept if
+            the loss falls and the tree keeps at most E events.
+        Passes stop when one keeps nothing (or after max_passes). Among the trees with at most E events met, the one
+        of lowest loss is returned (if none has at most E events: the last tree, with info["over"] True; this happens
+        only when every remaining event is the last event of its clone). An event leaves a clone only if the clone
+        keeps another event (fastppm-CN needs every clone to differ from its parent); a clone left without events by
+        changes of several segments takes back the change of least gain that removed one. rm_seq: the length of the
+        removal sequences (None: enough for the excess over E spread over the segments with events, at least 3).
+        The states the moves may set: the called states add_states[s] and the states on s, those set by the events of s
+        states (None: the search's segment_states): "called", "called+normal" or "wide" (see Search); with "wide" the
+        states on s are those of every clone on s, which adds (1, 1) and the states reached by a doubling.
+        Returns (tree, u, loss, lower, info) with info dict(passes, kept, forced, history: per pass a dict)."""
+        S, st = self.bulk.num_segments, self.stats["budget"]
+        states = self.segment_states if states is None else states
+        self._states_for(states)
+        st["steps"] += 1
+        head = f"  budget E={E}" if log and not where else f"    {where} budget E={E}"
+        best = (tree, u, loss, lower) if tree.num_events() <= E else None
+        hist = []
+        for npass in range(1, max_passes + 1):
+            N = tree.num_events()
+            t0 = time.time()
+            if rm_seq is None:
+                nseg = max(1, sum(1 for s in range(S) if any(s in x for x in tree.cn)))
+                rs = max(3, int(np.ceil(3 * max(0, N - E) / nseg)) + 1)
+            else:
+                rs = rm_seq
+            res = self.scorer.segment_budget_pass(_encode(tree), np.asarray(u, dtype=float), self._states_for(states),
+                                                  self.rounds, max_moves, m, False, add_seq, rs, states == "wide")
+            st["passes"] += 1
+            tp = time.time() - t0
+            st["seconds_pass"] += tp
+            plan, units, n_after = self._budget_allocate(res, N, E)
+            forced = N > E
+            info = dict(pass_=npass, events_before=N, forced=forced, segments=len(plan), seconds_pass=tp,
+                        screened=int(sum(r[7] for r in res)), evaluated=int(sum(r[8] for r in res)),
+                        adds=sum(1 for g, e, d in plan.values() if d > 0), removals=sum(1 for g, e, d in plan.values() if d < 0))
+            if self.log:
+                self.log(f"{head} pass {npass}: {N} events, segment pass {tp:.1f}s, {len(plan)} segments changed "
+                         f"({info['adds']} adding, {info['removals']} removing; parallel adds screened {info['screened']}, "
+                         f"computed {info['evaluated']}), gain at u {sum(g for g, e, d in plan.values()):.1f}; re-solving")
+            if not plan:
+                hist.append(info)
+                break
+            change = {s: p[1] for s, p in plan.items()}
+            gain = {s: p[0] for s, p in plan.items()}
+            was = set(self._empty(tree))  # clones without events before (none in a search tree)
+            while True:
+                t2 = self._with_segments(tree, change)
+                empty = [v for v in self._empty(t2) if v not in was]
+                if not empty:
+                    break
+                v = empty[0]
+                key = min((s for s in change if s in tree.cn[v] and all(w != v for w, x, y in change[s])),
+                          key=lambda s: (gain[s], s))
+                for un in units:  # a swap's two changes go together
+                    if key in un:
+                        for x in un:
+                            change.pop(x, None)
+            units = [[s for s in un if s in change] for un in units]
+            units = [un for un in units if un]
+            t2 = self._with_segments(tree, change)
+            t1 = time.time()
+            r = self._map([(t2, u)])[0] if self._ok(t2) else None
+            n_kept = 0
+            if r is not None and np.isfinite(r[0]) and (forced or (r[0] < loss and t2.num_events() <= E)):
+                how = "forced, kept" if forced and not r[0] < loss else "all kept"
+                tree, u, loss, lower = t2, r[2], r[0], r[1]
+                n_kept = len(change)
+                st["kept"] += 1
+                st["forced"] += int(forced)
+            elif forced:
+                raise RuntimeError(f"budget pass: the forced changes give an invalid tree or an infinite loss ({r})")
+            else:
+                st["fallback"] += 1
+                order = sorted(units, key=lambda un: (-sum(gain[s] for s in un), un))[:fallback_max]
+                for un in order:
+                    t3 = self._with_segments(tree, {s: change[s] for s in un})
+                    if t3.num_events() > E or len(self._empty(t3)) > len(self._empty(tree)) or not self._ok(t3):
+                        continue
+                    r3 = self._map([(t3, u)])[0]
+                    if r3[0] < loss:
+                        tree, u, loss, lower = t3, r3[2], r3[0], r3[1]
+                        n_kept += len(un)
+                st["fallback_kept"] += n_kept
+                how = (f"together {r[0] if r is not None else float('inf'):.1f}, not lower; one at a time "
+                       f"({len(order)} of {len(units)} units tried) kept {n_kept} segments")
+            ts = time.time() - t1
+            st["seconds_solve"] += ts
+            info.update(kept=n_kept, how=how, loss=loss, events_after=tree.num_events(), seconds_solve=ts)
+            hist.append(info)
+            if tree.num_events() <= E and (best is None or loss < best[2]):
+                best = (tree, u, loss, lower)
+            if self.log:
+                self.log(f"{head} pass {npass}: {how}, loss {loss:.1f}, {tree.num_events()} events, solve {ts:.1f}s")
+            if n_kept == 0:
+                break
+        over = best is None
+        if not over:
+            tree, u, loss, lower = best
+        elif self.log:
+            self.log(f"{head}: no tree with at most {E} events reached ({tree.num_events()} events left)")
+        return tree, u, loss, lower, dict(passes=len(hist), kept=sum(1 for h in hist if h.get("kept")), history=hist,
+                                          over=over)
+
+    def _batch(self, cands, res, j, threshold, tree, u, loss, lower, done, ctx, where, log):
+        """Batch acceptance: after the sweep's move j, the sweep's other fully scored moves whose loss is
+        below `threshold` (the lower bound of the tree the sweep started from) are tried in order of
+        loss. A move is applied (by its descriptor) to the current tree if the clones it involves are
+        disjoint from those of every move applied in this sweep and it moves another event; the result
+        is scored fully from the current usages and kept only if its loss is below the current tree's
+        lower bound, so every kept move still certainly lowers the loss. Returns the current tree."""
+        S, b = self.bulk.num_segments, self.stats["batch"]
+        used = set(cands[j][4])
+        ev = {cands[j][3][1]} if cands[j][3][0] == "event" else set()
+        kept = 0
+        for i in sorted(res, key=lambda i: (res[i][0], i)):
+            if i == j or not res[i][0] < threshold:
+                continue
+            d = cands[i][3]
+            if cands[i][4] & used or (d[0] == "event" and d[1] in ev):
+                continue
+            try:
+                t2, u2 = mv.apply(tree, u, d, S)
+            except (KeyError, ValueError, IndexError):
+                continue
+            if t2 is None or t2.key() == tree.key() or not self._ok(t2):
+                continue
+            r2 = self._map([(t2, u2)])[0]
+            b["tried"] += 1
+            if r2[0] < lower:
+                tree, u, loss, lower = t2, r2[2], r2[0], r2[1]
+                used |= cands[i][4]
+                if d[0] == "event":
+                    ev.add(d[1])
+                done.append(cands[i][2])
+                kept += 1
+                self.stats["accepted"][ctx] = self.stats["accepted"].get(ctx, 0) + 1
+        b["kept"] += kept
+        b["sweeps"] += int(kept > 0)
+        if self.log and kept:
+            head = "  polish" if log else f"    {where}"
+            self.log(f"{head}: batch acceptance kept {kept} more moves, now {loss:.1f}")
+        return tree, u, loss, lower
+
+    def _shadow(self, cands, flt, sel, cheap, res, j, lower, where, sweep, ex0):
+        """Shadow mode of the frequency filter: record how the filtered moves did."""
+        fs = self.stats["filter"]
+        rank = {i: r for r, i in enumerate(np.argsort([c[0] for c in cheap]).tolist())}
+        pos = {i: q for q, i in enumerate(sel)}
+        bad = [i for i in sel if flt[i]]
+        in_top = [i for i in bad if i in res]
+        below = [i for i in in_top if res[i][0] < lower]
+        fs["filtered_in_top"] += len(in_top)
+        fs["filtered_below_lower"] += len(below)
+        fs["filtered_chosen"] += int(bool(flt[j]))
+        best = min((rank[pos[i]] + 1 for i in bad), default=None)
+        if best is not None and (fs["best_filtered_rank"] is None or best < fs["best_filtered_rank"]):
+            fs["best_filtered_rank"] = best
+        fs["sweeps"].append(dict(where=where or "final", sweep=sweep, moves=len(cands), current_excess=float(ex0), filtered=len(bad),
+                                 best_rank=best, in_top=len(in_top), below_lower=len(below), chosen=bool(flt[j]),
+                                 top=[dict(screen=cheap[pos[i]][0], full=res[i][0], lower=lower) for i in in_top]))
+
+    def is_local_opt(self, tree, u):
+        """Whether a polish with reuse ended on this tree and these usages with a sweep of every
+        move that found none (so polishing it again would repeat that sweep)."""
+        x = self._local_opt.get(tree.key())
+        return x is not None and np.array_equal(x, np.asarray(u))
 
     def close(self):
         pass
@@ -333,7 +1528,7 @@ def order_counts(bulk, tree, M):
     counts SNVs whose multiplicities are not among the options (none, for an inferred tree).
     Clusters without SNVs on s are left out."""
     S = bulk.num_segments
-    st, ch = tree.states(S), tree.children()
+    st, ch, dbl = tree.states(S), tree.children(), tree.doubled()
     out = {}
     for w in range(1, tree.k):
         for s in tree.cn[w]:
@@ -343,7 +1538,7 @@ def order_counts(bulk, tree, M):
                 if len(idx) == 0:
                     continue
                 if kinds is None:
-                    kinds = snv_option_kinds(st[s], ch, tree.parent, w, True)
+                    kinds = snv_option_kinds(st[s], ch, tree.parent, w, True, doubled=dbl)
                 n = [0, 0, 0, 0]
                 for i in idx:
                     b, a = kinds.get(tuple(int(x) for x in M[i]), (None, None))
@@ -361,25 +1556,129 @@ def main():
     ap.add_argument("--kappa", type=float, default=-1.0)
     ap.add_argument("--eps", type=float, default=1.0)
     ap.add_argument("--screen", type=int, default=3)
+    ap.add_argument("--prior", choices=["none", "copy"], default="copy",
+                    help="prior on mutated copy numbers in the choice of multiplicities (none: best fit alone)")
+    ap.add_argument("--polish-reuse", choices=["off", "on"], default="on",
+                    help="polishing keeps the screened losses of moves across sweeps and re-screens part of them")
+    ap.add_argument("--polish-merge", choices=["off", "on"], default="on",
+                    help="stop a polish in growth when it reaches a tree an earlier polish of the same step went through")
+    ap.add_argument("--polish-growth", default="all",
+                    help="polishing inside growth: all (every kept tree at every step), best (the best kept tree only), "
+                         "every:m (all kept trees every m steps and at the last step), none")
+    ap.add_argument("--final-polish", choices=["best", "beam"], default="best",
+                    help="at the end, polish the best tree (best) or every tree of the final beam and keep the best (beam)")
+    ap.add_argument("--beam-refill", choices=["off", "polished", "unpolished"], default="off",
+                    help="refill a beam left with fewer than --beam distinct trees from the step's next extensions "
+                         "(polished, or entering unpolished with their full scores)")
+    ap.add_argument("--reuse-scope", choices=["ancestors", "direct"], default="direct",
+                    help="with --polish-reuse on: re-screen the moves involving a clone the last move changed "
+                         "(direct), or also an ancestor of one (ancestors)")
+    ap.add_argument("--reuse-top", type=int, default=3,
+                    help="with --polish-reuse on: moves re-screened by their kept loss, as a multiple of screen * 5")
+    ap.add_argument("--move-filter", choices=["off", "shadow", "on"], default="off",
+                    help="frequency filter on polishing moves (shadow: computed and recorded, every move screened)")
+    ap.add_argument("--merge-rows", choices=["off", "on"], default="on",
+                    help="fastppm-CN solves one row per (segment, chosen multiplicities) with the reads summed (same loss)")
+    ap.add_argument("--screen-iterations", type=int, default=10,
+                    help="iterations of fastppm-CN per sample in a screen (one round of alternation)")
+    ap.add_argument("--warm-state", choices=["off", "on"], default="on",
+                    help="solves of a tree after its first, and full scores of screened candidates, start from the full "
+                         "ADMM state of the previous solve (not only its usages)")
+    ap.add_argument("--kappa-reuse", choices=["off", "on"], default="on",
+                    help="screens take kappa per sample from the tree they come from instead of predicting it")
+    ap.add_argument("--batch-accept", choices=["off", "on"], default="off",
+                    help="after a polishing sweep's move, also apply its other fully scored moves below the lower bound "
+                         "that involve other clones and events, each confirmed by a full score")
+    ap.add_argument("--read-error", default="auto",
+                    help="read-error rate nu of the SNV row loss, a number in [0, 1/2), or auto: the value of the "
+                         "instance's noise.json (key error_rate) if present, else 0 (the binomial loss)")
+    ap.add_argument("--doubling", choices=["off", "on"], default="on",
+                    help="growth may add a clone with a whole-genome doubling, and polishing moves, adds and drops "
+                         "doublings (at most one on any path from the root)")
+    ap.add_argument("--trunk", choices=["normal", "majority"], default="majority",
+                    help="start tree: the tumor clone carries every cluster (normal) and, for every segment, a "
+                         "copy-number event to its state of largest mean call over the samples unless (1,1) (majority)")
+    ap.add_argument("--growth-events", choices=["clusters", "all", "prescreen"], default="prescreen",
+                    help="the new clone of a growth step carries an SNV cluster or a doubling (clusters), or also a "
+                         "lone copy-number event (all), or a lone copy-number event among the best --prescreen-keep "
+                         "of those by their gain in the segment loss at fixed usages (prescreen)")
+    ap.add_argument("--prescreen-keep", type=int, default=250,
+                    help="with --growth-events prescreen: copy-number extensions per beam tree passed to the screen "
+                         "(< 0: all, with their pre-screen ranks recorded)")
+    ap.add_argument("--prescreen-usage", choices=["expand", "grid"], default="grid",
+                    help="with --growth-events prescreen: the pre-screen gain at the usages expand gives (expand), or the "
+                         "best over the new clone's share in its parent's usage on a grid (grid; the screen starts there)")
+    ap.add_argument("--prescreen-clusters", choices=["off", "on"], default="off",
+                    help="with --growth-events prescreen: screen only the best --prescreen-cluster-keep extensions whose "
+                         "new clone carries a moved SNV cluster, by their gain in the cluster's loss at fixed usages")
+    ap.add_argument("--prescreen-cluster-keep", type=int, default=50,
+                    help="with --prescreen-clusters on: cluster extensions per beam tree passed to the screen (< 0: all)")
+    ap.add_argument("--option-cache", choices=["off", "on"], default="on",
+                    help="cache the multiplicity option tables of the groups (cluster, segment) in the core (same losses)")
+    ap.add_argument("--segment-step", choices=["off", "on"], default="on",
+                    help="place copy-number events per segment at fixed usages (the segment step), alternating with "
+                         "sweeps of the structural moves; off: copy-number events move one at a time in polishing")
+    ap.add_argument("--cluster-step", choices=["off", "on"], default="on",
+                    help="place SNV clusters at fixed usages (the cluster step: every cluster to its best clone by the "
+                         "loss of its SNVs at u, jointly, then a full score), alternating with the segment step; off: "
+                         "clusters move one at a time in the polishing sweeps")
+    ap.add_argument("--cluster-sweep", choices=["off", "on"], default="on",
+                    help="with --cluster-step on: the single-cluster moves stay in the polishing sweeps (on) or leave them "
+                         "(off)")
     ap.add_argument("--json", type=str)
     a = ap.parse_args()
+    nu = resolve_error_rate(a.read_error, a.instance)
 
     bulk = load_bulk(a.instance)
     truth = load_truth(a.instance, bulk)
-    srch = Search(bulk, beam=a.beam, workers=a.workers, kappa=a.kappa, eps=a.eps, screen=a.screen)
+    srch = Search(bulk, beam=a.beam, workers=a.workers, kappa=a.kappa, eps=a.eps, screen=a.screen, prior=a.prior,
+                  reuse=a.polish_reuse, reuse_top=a.reuse_top, move_filter=a.move_filter, reuse_scope=a.reuse_scope,
+                  merge=a.polish_merge, polish_growth=a.polish_growth, refill=a.beam_refill, merge_rows=a.merge_rows == "on",
+                  screen_iterations=a.screen_iterations, warm_state=a.warm_state, kappa_reuse=a.kappa_reuse,
+                  batch_accept=a.batch_accept, error_rate=nu, doubling=a.doubling, trunk=a.trunk,
+                  growth_events=a.growth_events, segment_step=a.segment_step, prescreen_keep=a.prescreen_keep,
+                  prescreen_usage=a.prescreen_usage, cluster_step=a.cluster_step,
+                  cluster_sweep=a.cluster_sweep, prescreen_clusters=a.prescreen_clusters,
+                  prescreen_cluster_keep=a.prescreen_cluster_keep, option_cache=a.option_cache)
+    srch.stats["trunk"] = dict(mode=a.trunk, events=len(start_tree(bulk, a.trunk).cn[1]))
+    srch.stats["doubling"] = a.doubling
     tt = true_tree(bulk, truth)
-    gt = score(bulk, tt, truth["u"], M=truth["M"], kappa=a.kappa, eps=a.eps)
+    gt = score(bulk, tt, truth["u"], M=truth["M"], kappa=a.kappa, eps=a.eps, error_rate=nu)
+    # the true tree scored as the search scores trees (refitted multiplicities, with the prior)
+    gt_fit = srch.scorer.score([_encode(tt)], [np.asarray(truth["u"], dtype=float)], srch.rounds, 100000)[0][0]
     k = tt.k if a.clones == "true" else int(a.clones)
     events = srch.events
     print(f"{a.instance}: {tt.k} clones, {bulk.cluster.max() + 1} clusters, {len(events) - bulk.cluster.max() - 1} "
-          f"copy-number events, {bulk.num_samples} samples; ground truth loss {gt['loss']:.1f}; searching for {k} clones, beam {a.beam}")
+          f"copy-number events, {bulk.num_samples} samples; ground truth loss {gt['loss']:.1f} (true multiplicities), "
+          f"{gt_fit:.1f} (refitted, prior {a.prior}); searching for {k} clones, beam {a.beam}; polish reuse "
+          f"{a.polish_reuse} (top {a.reuse_top} x {a.screen * 5}, {a.reuse_scope}), merge {a.polish_merge}, "
+          f"polish in growth {a.polish_growth}, final polish {a.final_polish}, beam refill {a.beam_refill}, "
+          f"move filter {a.move_filter}; merge rows {a.merge_rows}, screen iterations {a.screen_iterations}, warm state "
+          f"{a.warm_state}, kappa reuse {a.kappa_reuse}, batch accept {a.batch_accept}; read-error rate {nu:g} "
+          f"({a.read_error}); doubling {a.doubling}, trunk {a.trunk} ({srch.stats['trunk']['events']} copy-number events); "
+          f"growth events {a.growth_events}"
+          f"{f' (keep {a.prescreen_keep}, usage {a.prescreen_usage})' if a.growth_events == 'prescreen' else ''}, segment step {a.segment_step}, cluster step {a.cluster_step} (cluster moves in sweeps {a.cluster_sweep}), cluster pre-screen {a.prescreen_clusters}"
+          f"{f' (keep {a.prescreen_cluster_keep})' if a.prescreen_clusters == 'on' else ''}, option cache {a.option_cache}")
+    if srch.ffilter is not None:
+        lv = srch.filter_level
+        print(f"  move filter: Bonferroni z {lv['z']:.2f} over {lv['limits']} one-sided limits (alpha {lv['alpha']}); "
+              f"true tree {'fails' if srch.ffilter.check([tt])[0] > 0 else 'passes'}")
     t0 = time.time()
     beam = srch.grow(k)
     tree, u, loss, lower = beam[0]
     t_grow = time.time() - t0
     grown = agreement(tree, tt, events)
-    print(f"  grown: loss {loss:.1f} ({loss - gt['loss']:+.1f} from the ground truth), agreement {fmt(grown)}, {t_grow:.0f}s")
-    tree, u, loss, lower, moves = srch.polish(tree, u, loss, lower)
+    print(f"  grown: loss {loss:.1f} ({loss - gt_fit:+.1f} from the refitted true tree), agreement {fmt(grown)}, {t_grow:.0f}s")
+    finals = []
+    for i, (t, uu, ls, lw) in enumerate(beam if a.final_polish == "beam" else beam[:1]):
+        if srch.reuse == "on" and srch.is_local_opt(t, uu):
+            print(f"  final polish of beam tree {i + 1} skipped: it would repeat the last sweep of its polish in growth")
+            finals.append((t, uu, ls, lw, []))
+        else:
+            if a.final_polish == "beam":
+                print(f"  final polish of beam tree {i + 1} (loss {ls:.1f})")
+            finals.append(srch.polish(t, uu, ls, lw))
+    tree, u, loss, lower, moves = min(finals, key=lambda x: x[2])
     # final scoring, for the multiplicities that go with the usages
     lf, _, uf, Mf = srch.scorer.score([_encode(tree)], [np.asarray(u, dtype=float)], srch.rounds, 100000, True)
     u, M = uf[0], Mf[0]
@@ -389,16 +1688,65 @@ def main():
     dt = time.time() - t0
     srch.close()
     final = agreement(tree, tt, events)
-    print(f"  polished: loss {loss:.1f} ({loss - gt['loss']:+.1f} from the ground truth), {len(moves)} moves, "
-          f"agreement {fmt(final)}, {srch.solves} trees scored, {dt:.0f}s")
+    print(f"  polished: loss {loss:.1f} ({loss - gt_fit:+.1f} from the refitted true tree), {len(moves)} moves, "
+          f"agreement {fmt(final)}, {srch.solves} trees scored, {dt:.0f}s; doublings on the edges into clones "
+          f"{[v for v in range(tree.k) if tree.dbl[v] is not None]}")
+    st = srch.stats
+    print("  time in scoring: " + ", ".join(f"{c} {n} trees {x:.1f}s" for c, (n, x) in sorted(st["time"].items())))
+    print(f"  accepted polishing moves: {st['accepted']}; sweeps: {st['sweeps']}; cache hits {st['cache_hits']}; "
+          f"screened in polishing with reuse: {st['screened']}")
+    if a.growth_events == "prescreen":
+        ps = st["prescreen"]
+        wr = [x for x in ps["winner_ranks"] if x is not None]
+        kr = [x for r in ps["kept_ranks"] for x in r]
+        print(f"  pre-screen: {ps['kept']} of {ps['cn']} copy-number extensions passed to the screen, {ps['seconds']:.1f}s; "
+              f"step winners with a copy-number event {len(wr)} of {len(ps['winner_ranks'])}, their pre-screen ranks "
+              f"{wr}; kept trees with one {len(kr)}, largest rank {max(kr, default=None)}, ranks {sorted(kr)}")
+    for name, on in (("segment", srch.segment_step_on), ("cluster", srch.cluster_step_on)):
+        if not on:
+            continue
+        g = st[name]
+        print(f"  {name} step: {g['steps']} steps, {g['passes']} passes, {g['kept']} kept together, {g['fallback']} "
+              f"fallbacks keeping {g['fallback_kept']} {name} changes, {g['proposed']} {name} changes proposed, "
+              f"{g['emptied']} reverted for an empty clone; {g['seconds_pass']:.1f}s in passes, "
+              f"{g['seconds_solve']:.1f}s in full scores")
+    if srch.batch_accept:
+        b = st["batch"]
+        print(f"  batch acceptance: {b['kept']} extra moves kept of {b['tried']} tried, in {b['sweeps']} sweeps")
+    sl = srch.step_log
+    print(f"  growth steps with fewer than {a.beam} distinct trees before refill: "
+          f"{sum(x['distinct'] < a.beam for x in sl)} of {len(sl)} (distinct per step: {[x['distinct'] for x in sl]}); "
+          f"refills added {sum(x['added'] for x in sl)} of {sum(x['tries'] for x in sl)} tried")
+    dp = st["dup_polish"]
+    print(f"  polishes in growth: {dp[0]}, {dp[1]} ended on a tree an earlier polish of the same step ended on "
+          f"({dp[2]:.1f}s in them); {st['merged']} merged into an earlier polish")
+    if srch.ffilter is not None:
+        fs = st["filter"]
+        print(f"  move filter: {fs['filtered']} of {fs['checked']} moves filtered ({fs['filtered_clone']} clone, "
+              f"{fs['filtered_event']} event), {fs['seconds']:.2f}s ({1e6 * fs['seconds'] / max(fs['checked'], 1):.1f} "
+              f"us/move), current tree fails in {fs['current_violates']} sweeps"
+              + (f"; shadow: {fs['filtered_in_top']} filtered in the top {a.screen * 5}, {fs['filtered_below_lower']} "
+                 f"below the lower bound, {fs['filtered_chosen']} chosen, best screen rank of a filtered move "
+                 f"{fs['best_filtered_rank']}" if a.move_filter == "shadow" else ""))
     if a.json:
-        json.dump(dict(instance=a.instance, clones=k, gt_loss=gt["loss"], loss_grown=beam[0][2], loss=loss,
+        json.dump(dict(instance=a.instance, clones=k, prior=a.prior, gt_loss=gt["loss"], gt_loss_refit=gt_fit, loss_grown=beam[0][2], loss=loss,
                        agree_grown=grown, agree=final, solves=srch.solves, time_grow=t_grow, time=dt, moves=moves,
+                       polish_reuse=a.polish_reuse, reuse_top=a.reuse_top, reuse_scope=a.reuse_scope, polish_merge=a.polish_merge,
+                       polish_growth=a.polish_growth, final_polish=a.final_polish, beam_refill=a.beam_refill,
+                       merge_rows=a.merge_rows, screen_iterations=a.screen_iterations, warm_state=a.warm_state,
+                       kappa_reuse=a.kappa_reuse, batch_accept=a.batch_accept, read_error=a.read_error, error_rate=nu,
+                       doubling=a.doubling, trunk=a.trunk, growth_events=a.growth_events, prescreen_keep=a.prescreen_keep, prescreen_usage=a.prescreen_usage,
+                       segment_step=a.segment_step, cluster_step=a.cluster_step, cluster_sweep=a.cluster_sweep,
+                       prescreen_clusters=a.prescreen_clusters, prescreen_cluster_keep=a.prescreen_cluster_keep,
+                       option_cache=a.option_cache,
+                       steps=srch.step_log,
+                       move_filter=a.move_filter, stats=srch.stats,
                        tree=dict(parent=tree.parent, clusters=[sorted(x) for x in tree.clusters],
                                  cn=[{str(s): list(b) for s, b in x.items()} for x in tree.cn], u=u.tolist(),
-                                 M=M.tolist()),
+                                 M=M.tolist(), doubling=[v for v in range(tree.k) if tree.dbl[v] is not None]),
                        history=[dict(parent=t.parent, clusters=[sorted(x) for x in t.clusters],
                                      cn=[{str(s): list(b) for s, b in x.items()} for x in t.cn], u=np.asarray(uu).tolist(),
+                                     doubling=[v for v in range(t.k) if t.dbl[v] is not None],
                                      loss=float(ls)) for t, uu, ls, _ in srch.history]),
                   open(a.json, "w"), indent=1, default=float)
 

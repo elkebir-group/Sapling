@@ -6,11 +6,11 @@ This note explains how to build and run it, what the code does, what we have see
 
 ## Setup
 
-Sapling-CN needs fastppm-CN, the `copy-number` branch of `elkebir-group/fastppm`, with the warm-start option `initial_usages` of `CopyNumberADMM::Options`.
+Sapling-CN needs fastppm-CN, the `cn-beta-binomial` branch of `elkebir-group/fastppm` (PR #6 into `copy-number`), with the warm-start options `initial_usages`, `initial_state` and `return_state` of `CopyNumberADMM::Options` and `Instance::row_snvs`.
 Its scoring core is a C++ extension built against the fastppm-CN sources.
 
 ```bash
-git clone -b copy-number git@github.com:elkebir-group/fastppm.git fastppm-cn
+git clone -b cn-beta-binomial git@github.com:elkebir-group/fastppm.git fastppm-cn
 cmake -S cpp -B build -DFASTPPM_CN_DIR=<fastppm-cn> -DPython_EXECUTABLE=<python>
 cmake --build build -j8
 ```
@@ -37,6 +37,7 @@ An instance is a directory with three files, as written by `generatebulk` of clo
 | `snvs.tsv` | snv, sample, segment, variant reads, total reads |
 | `cn.tsv` | segment, sample, x, y, fraction of cells in state (x, y) |
 | `clusters.tsv` | snv, cluster |
+| `noise.json` (optional) | `error_rate`: the read-error rate ν of the SNV reads, measured beforehand (for HG008, `scripts/hg008_noise.py` from the heterozygous germline SNPs) |
 
 A cluster is the set of SNVs introduced on one edge of the true tree.
 For evaluation, the directory also holds the clonesim output (`tree.tsv`, `node.tsv`, `proportions.tsv`).
@@ -64,7 +65,32 @@ python -m sapling.cn.viz run <instance> out.json out/found
 | `--workers` | threads of the scoring core (default 8) |
 | `--screen` | the best `screen` × beam candidates of a step are scored fully (default 3) |
 | `--kappa`, `--eps` | penalty scale and duality-gap tolerance of fastppm-CN (default: kappa computed from each instance, and a gap of 1) |
-| `--json` | output: the tree, its usages and multiplicities, and the best tree of every step (`history`) |
+| `--prior` | `copy` (default): multiplicities by MAP with the prior on mutated copy numbers; `none`: best fit alone (the earlier behavior) |
+| `--polish-reuse` | `on` (default): polishing keeps the screened loss of every move across sweeps and re-screens only part of them (see Search); `off`: every sweep screens every move (the earlier behavior) |
+| `--reuse-scope` | with reuse: re-screen the moves that involve a clone the last move changed (`direct`, default) or also any ancestor of one (`ancestors`) |
+| `--reuse-top` | with reuse: also re-screen the best `reuse-top` × screen × 5 of the other moves by their kept loss (default 3) |
+| `--polish-merge` | `on` (default): a polish in growth stops when it reaches a tree that an earlier polish of the same step went through (it would end on a tree the beam already has); `off` |
+| `--polish-growth` | polishing inside growth: `all` (default, every kept tree at every step), `best` (the best kept tree only; the others stay unpolished, ranked by their full scores), `every:m` (all kept trees every m steps and at the last step), `none` |
+| `--beam-refill` | `off` (default); `polished` or `unpolished`: when a step's beam has fewer than `--beam` distinct trees after polishing, refill it from the step's next extensions (by full score, then screen rank), polished (at most screen × beam tried) or unpolished |
+| `--final-polish` | `best` (default): polish the best tree at the end; `beam`: polish every tree of the final beam and keep the best |
+| `--move-filter` | frequency filter on polishing moves (`filter.py`): `off` (default), `shadow` (computed and recorded, every move screened), `on` |
+| `--merge-rows` | `on` (default): after every choice of multiplicities, the SNVs of one segment with the same multiplicities are one row of fastppm-CN with their reads summed (the same loss as a function of the frequencies, since fastppm-CN leaves out the binomial coefficients) (default); `off`: one row per SNV |
+| `--screen-iterations` | iterations of fastppm-CN per sample in a screen (default 10) |
+| `--warm-state` | `on` (default): every solve of a tree after its first starts from the full ADMM state of the previous one (frequencies, multipliers, y-update starts; rows matched by segment and multiplicities), and the full score of a screened candidate starts from its screen's state, not only its usages; `off` |
+| `--kappa-reuse` | `on` (default): screens take the penalty factor kappa of every sample from the tree they come from (its last full score) instead of predicting it; full scores always predict it; `off` |
+| `--read-error` | read-error rate ν of the SNV row loss: a number in [0, 1/2), or `auto` (default): `error_rate` of the instance's `noise.json` if present, else 0 (the binomial loss). With ν > 0 a read shows the variant with probability ν + (1 − 2ν) VAF and −log is continued below ν by its tangent (fastppm-CN's `Instance::error_rate`), so every SNV row has a finite loss, also at VAF 1 with reference reads; the multiplicity choice uses the same loss. Losses under different ν are not comparable |
+| `--batch-accept` | `on`: after a polishing sweep's move, its other fully scored moves below the lower bound of the tree the sweep started from are applied too, in order of loss, if they involve other clones and events, each confirmed by a full score below the current lower bound; `off` (default) |
+| `--doubling` | `on` (default): growth may add a clone whose edge carries only a new whole-genome doubling, and polishing moves, adds and drops doublings like copy-number events (see Model); `off`: no doubling is added |
+| `--trunk` | start tree: `majority` (default): the tumor clone carries every cluster and, for every segment, a copy-number event to its majority state, the state most samples call dominant (one vote per sample, its state of largest μ), unless that is (1,1) (ties: the lower state by a+b, then a); `normal`: the tumor clone carries every cluster and no copy-number event (the earlier start) |
+| `--growth-events` | `prescreen` (default): every extension whose new clone carries an SNV cluster or a doubling (moved or new), and of those whose new clone carries a lone copy-number event (s, B) the best `--prescreen-keep` per beam tree by their gain in the segment loss L_s at fixed usages (no other segment's loss changes at those usages); `all`: every extension (the earlier growth); `clusters`: clusters and doublings only |
+| `--prescreen-keep` | copy-number extensions per beam tree passed to the screen by `--growth-events prescreen` (default 250; < 0: all, with their pre-screen ranks recorded) |
+| `--prescreen-usage` | `grid` (default): the pre-screen gain is the best over the new clone's share (0, 1/4, 1/2, 3/4, 1) of its parent's usage, and the screen starts there; `expand`: at the usages the extension starts from (a leaf half of its parent's usage, a clone splitting an edge 0) |
+| `--prescreen-clusters` | with `--growth-events prescreen`: `on`: of the extensions whose new clone carries a moved SNV cluster c, only the best `--prescreen-cluster-keep` (default 50) per beam tree by their gain in the cluster loss L_c at fixed usages (only L_c changes there; usages as `--prescreen-usage`) are screened; `off` (default) |
+| `--option-cache` | `on` (default): the core caches the multiplicity option tables of the groups (cluster, segment) by the states, doubling flags and shape of the subtree of the cluster's clone and the state of its parent (the same losses bit for bit); `off` |
+| `--segment-step` | `on` (default): copy-number events are placed per segment at fixed usages: for every segment s independently (C++ core, parallel over segments), the best move of an event of s (move to another clone, drop, change of state, add a called state) is applied while the segment loss L_s at u falls (the loss at u is the sum of L_s); the changes of all segments are applied together and the tree is scored fully, kept if its loss falls (else segment by segment in order of gain); passes repeat until none changes the tree. Polishing alternates this step to convergence with one sweep of the structural moves (clone moves; moves of clusters and doublings), without single copy-number event moves; kept trees of a growth step that are not polished get the segment step alone. `off`: copy-number events move one at a time in polishing |
+| `--cluster-step` | `on` (default): SNV clusters are placed at fixed usages: every cluster c to its best other clone by the loss L_c of its SNVs at u (rows and prior; C++ core, parallel over clusters), if its clone keeps another event; the moves of all clusters are applied together and the tree is scored fully, kept if its loss falls (else cluster by cluster in order of gain). Polishing alternates the segment and cluster steps to convergence before each sweep of structural moves; `off` |
+| `--cluster-sweep` | with `--cluster-step on`: single-cluster moves stay in the polishing sweeps (`on`, default) or leave them (`off`) |
+| `--json` | output: the tree (with `doubling`, the clones whose edge is a doubling), its usages and multiplicities, the best tree of every step (`history`), and timings and counts (`stats`, with `trunk` and `doubling`) |
 
 The run prints the loss of the true tree (with the true multiplicities) and of the inferred tree, and the agreement between them.
 Agreement is the fraction of ordered pairs of events whose ancestor relation is the same in both trees, over all pairs and split into cluster pairs (`cc`), copy-number pairs (`ss`) and mixed pairs (`cs`).
@@ -79,24 +105,38 @@ Counts of 0 are left out.
 ## Model
 
 The tree has the normal clone as its root, in state (1,1) on every segment.
-Every other edge carries SNV clusters (any number) and copy-number events, and at least one event.
+Every other edge carries SNV clusters (any number), copy-number events or a whole-genome doubling, and at least one event.
 A copy-number event (s, B) sets segment s to state B, with at most one event per segment on an edge.
 The state of a clone on s is set by the nearest event on s at or above it.
-Each state appears on one edge only (no homoplasy), and an allele with zero copies cannot come back.
+A doubling on the edge into w sets every segment from (a, b) at the parent to (2a, 2b) at w (decifer2's `docs/methods/whole-genome-doubling.md`).
+At most one doubling lies on any path from the root (doublings on different branches are independent), and a doubling edge carries no copy-number event (it may carry clusters).
+Each copy-number event (s, B) is placed on one edge only (no homoplasy) within each region: above every doubling, and below each doubling.
+So the same (s, B) may be placed once above the doublings and once below each, e.g. (1,1) → (1,0) on the trunk and (2,0) → (1,0) below a doubling.
+States reached by a doubling are not acquisitions, and an allele with zero copies cannot come back (2 · 0 = 0).
+In the code a node carries the doubling's id (`Tree.dbl`), a doubling is the event `("d", id)`, and a copy-number event below doubling d is `("s", s, B, d)` (above every doubling `("s", s, B)` as before), so move descriptors name clones by their events also with doublings; `Tree.key` leaves out doubling ids and region tags.
+The number and placement of doublings are inferred, not preset.
 A copy-number event may be missing from a tree, and its call then counts as unexplained.
 
 Each SNV is gained once, on the edge of its cluster, on one copy of one allele.
 If that edge also changes the segment, the SNV may arise before or after the change.
 Below it, an amplification of the mutated allele adds between 0 and all of the new copies, and a deletion keeps any feasible number of mutated copies.
+Across a doubling every count doubles exactly (k → 2k with probability 1; an SNV is never lost there).
+An SNV of a cluster on a doubling edge has the two SNV birth positions of an edge with a change: before the doubling (in the parent's state, m(w, i) = 2) and after it (m(w, i) = 1), weighted by ω like any other change; a segment in state (0,0) at the parent has no change.
 `tree.snv_option_kinds` lists the resulting multiplicity vectors, each marked as coming from an SNV before or after the change.
 
 ## Scoring a tree
 
-The loss sums over the samples the binomial negative log-likelihood of all SNVs plus w_{p,s} times the squared error of the state fractions of every segment.
+The loss sums over the samples the binomial negative log-likelihood of all SNVs (with `--read-error` ν > 0, fastppm-CN's read-error loss of every SNV row) plus w_{p,s} times the squared error of the state fractions of every segment.
+The squared error runs over the called states and every state the tree gives the segment (μ = 0 for a state the caller did not report, such as one reached by a doubling): fastppm-CN has a row for every state of the tree, and a called state that no clone has adds w_{p,s} μ².
 w_{p,s} is the total read depth of the SNVs on segment s in sample p.
 The denominator of each VAF is the mean copy number from the calls, as in fastppm-CN.
 
 Given the usages, every SNV takes the allowed multiplicities that fit its reads in all samples best.
+With `--prior copy` (the default) "best" is the MAP: the binomial negative log-likelihood minus the log prior of the multiplicity vector.
+The prior is that of decifer2's `docs/methods/prior-on-mutated-copy-numbers.md`: the hit allele with probability its copies over all copies, then a hypergeometric draw at every loss below and a Pólya urn at every gain.
+An SNV on an edge that changes its segment has two SNV birth positions, before the change (born in the parent's state, the change acts on it) and after it (m = 1 at the clone), and the prior of a vector is `ω_before P(vector | before) + ω_after P(vector | after)` (`tree.snv_option_table`), divided by `ω_before (1 − P(lost | before)) + ω_after`: an observed SNV is present, and an SNV born before the change can lose every mutated copy at the clone (`tree.p_lost`).
+The SNV birth weights ω of every (cluster, segment) with a change on its edge start uniform and, after every choice of multiplicities, take a step that lowers `−Σ_i log prior(M_i) − α Σ log ω` (α = 1) given the choice: minorize-maximize iterations on ω_before, with the responsibilities of the two positions and a tangent of the log normalizer (`grow.omega_step`).
+The loss then adds `−Σ_i log prior(M_i) − α Σ log ω`.
 Given the multiplicities, fastppm-CN solves for the usages of each sample, warm-started from the current usages.
 Scoring alternates the two, at most 3 rounds.
 This is coordinate descent, so the result is a local optimum.
@@ -106,16 +146,27 @@ The two agree to the last digit, and the search uses the core.
 
 ## Search
 
-1. Start from the normal clone and one tumor clone that carries every SNV cluster.
+1. Start from the normal clone and one tumor clone that carries every SNV cluster (`--trunk normal`) and, with `--trunk majority` (default), for every segment a copy-number event to its majority state (one vote per sample for its dominant state) unless (1,1).
+   Growth and polishing may move or drop these events like any other (a drop needs another event on the same edge, as for every drop).
 2. To go from k to k+1 clones, add one clone as a new leaf or by splitting an edge, and give it one event.
-   The event is moved from another edge, or it is a copy-number event not yet in the tree.
-   All candidates are screened with one round of alternation and at most 10 iterations of fastppm-CN per sample.
+   The event is moved from another edge, or it is a copy-number event not yet in the tree (in a region where it is not), or a new doubling (`--doubling on`), when the tree stays valid.
+   All candidates are screened with one round of alternation and at most `--screen-iterations` (10) iterations of fastppm-CN per sample.
    The best `screen` × beam are scored fully, and the best `--beam` are kept.
-3. Each kept tree is polished.
+3. Each kept tree is polished (`--polish-growth all`; or only the best kept tree, all of them every m steps, or none).
    A polishing step tries every move that keeps the number of clones, and applies the best one.
-   The moves reattach a clone with its subtree, move everything on a clone's edge to a new clone, swap everything on two edges, and move a single event.
+   The moves reattach a clone with its subtree, move everything on a clone's edge to a new clone, swap everything on two edges, and move a single event (a doubling counts as one event: it is moved, added on an edge or dropped like a copy-number event).
    A move is accepted only when its loss is below the lower bound of the current tree, so it lowers the minimum for the chosen multiplicities.
-4. Stop at the requested number of clones, and polish the best tree once more.
+   Each sweep screens the moves and scores the best screen × 5 of the screened ones fully.
+   With `--polish-reuse on`, every move has a descriptor that names clones by their events (`moves.py`), so it survives the renumbering of clones.
+   The first sweep screens every move and keeps each move's screened loss minus the loss of the current tree.
+   After a move is applied, the next sweep screens the moves not seen before, the moves that involve a clone the applied move changed (a new set of events, or a new parent, children or states; with `--reuse-scope ancestors` also the ancestors of those clones), and the best `reuse-top` × screen × 5 of the others by their kept difference.
+   A sweep of part of the moves that finds nothing is followed by a sweep of every move, so polishing still stops only at a local optimum for all moves.
+   Within one polish a tree scored before with the same settings comes from a cache, and the final polish is skipped when it would repeat the last sweep of the best tree's polish in growth.
+   With `--polish-merge on`, a polish in growth stops as soon as it reaches a tree that an earlier polish of the same step went through.
+   With `--move-filter on`, moves whose tree contradicts the cellular prevalences of the clusters estimated from the reads (Bonferroni confidence limits, `filter.py`) are not screened, when the current tree itself passes the checks.
+   On l10s45 (beam 5) reuse with the direct scope cuts the time by 13–14% and merging by 20–25%, both at the same final loss; together by about 30%.
+   In shadow mode the filter drops 22–25% of the moves and none that the search accepted, but some it would have scored fully, so it stays off.
+4. Stop at the requested number of clones, and polish the best tree once more, to convergence (`--final-polish beam`: every tree of the final beam).
 
 ## Results
 
@@ -136,10 +187,9 @@ An l20 tree (28 clones) takes about 8 minutes at beam 5 with the earlier absorb 
 
 ## Known problems
 
-- Each SNV picks its own best multiplicities, with no prior.
-  Trees that give SNVs more options gain from it.
-  A prior over multiplicities, or summing over them, is the principled fix, but the prior is not defined yet.
-  It follows from the copy-number history (an allele is hit in proportion to its copies, and later gains and losses act on random copies), except for the order of an SNV and a copy-number change on the same edge.
+- Without the prior (`--prior none`), each SNV picks its own best multiplicities, and trees that give SNVs more options gain from it.
+  With the prior, each SNV still picks one vector (MAP), not a sum over them.
+  The prior is not renormalized when the cap truncates the options.
 - The number of clones is given.
   The loss keeps falling as clones are added, so it cannot choose it.
   The marginal likelihood with the usages integrated out (Laplace approximation with a correction for usages at 0) peaks at 14 clones on l10s45, against 16 in the true tree.

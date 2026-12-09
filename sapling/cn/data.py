@@ -3,12 +3,15 @@
 `load_bulk` reads the input: snvs.tsv (snv, sample, segment, variant, total), cn.tsv
 (segment, sample, x, y, fraction), and optionally clusters.tsv (snv, cluster), as written
 by clonesim's generatebulk. The SNVs of a cluster are introduced on the same edge.
+`load_noise` reads the optional noise.json of an instance (key error_rate: the read-error rate
+nu of the SNV reads, measured beforehand, e.g. by scripts/hg008_noise.py).
 `load_truth` reads the true tree of a clonesim instance (tree.tsv, node.tsv,
 proportions.tsv), for evaluation only.
 `load_clonesim` is the input of the single-sample prototype (run.py, search.py), which
 also takes SNV clusters from the truth.
 """
 import csv
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -128,6 +131,12 @@ def load_bulk(path):
         ci = {c: j for j, c in enumerate(ids)}
         cluster = np.array([ci[cl[m]] for m in snv_ids.tolist()])
     return Bulk(v=v, d=d, seg=seg, mu=mu, snv_ids=snv_ids, segment_ids=segment_ids, cluster=cluster)
+
+
+def load_noise(path):
+    """The instance's noise.json as a dict ({} if absent): error_rate, the read-error rate nu of every SNV row."""
+    f = Path(path) / "noise.json"
+    return json.load(open(f)) if f.exists() else {}
 
 
 def _read_clonesim(path):

@@ -1,28 +1,58 @@
 // Sapling-CN scoring core: the loss of many clone trees at once, on a pool of threads.
 //
-// A tree is given by its parent array, the SNV clusters on the edge into every clone, and
-// the copy-number events on the edge into every clone ((segment, x, y): segment s acquires
-// state (x, y)). Scoring a tree is the same as sapling.cn.grow.score:
-//   1. the state of every clone on every segment (the nearest event at or above it);
+// A tree is given by its parent array, the SNV clusters on the edge into every clone, the
+// copy-number events on the edge into every clone ((segment, x, y): segment s acquires
+// state (x, y)), and per clone whether the edge into it is a whole-genome doubling (every
+// segment from (a, b) to (2a, 2b)). Scoring a tree is the same as sapling.cn.grow.score:
+//   1. the state of every clone on every segment (the nearest event at or above it, doubled
+//      across a doubling edge);
 //   2. for every cluster c on the edge into w and every segment s with SNVs of c, the
 //      multiplicities (over the clones) that an SNV of c on s may have (snv_options);
 //   3. alternately, every SNV takes its options' best fit to its reads in all samples given
 //      the usages, and fastppm-CN fits the usages of every sample given the multiplicities
 //      (started from the last usages), at most `rounds` times or until no multiplicity changes.
+//      The fit of an SNV to its reads is fastppm-CN's SNV row loss (error_rate nu): the binomial NLL of the VAF
+//      y / hat c_s, clipped to [1e-12, 1 - 1e-12] (nu = 0), or the read-error loss (nu > 0): a read shows the variant
+//      with probability t = nu + (1 - 2 nu) y / hat c_s, and -log is continued below tau = nu by its tangent, so the
+//      loss is finite at every y (CopyNumberADMM::snv_row_loss; the solves get Instance::error_rate = {nu}).
+//      With the prior "copy", the best fit is the MAP: the row loss minus the log prior on
+//      mutated copy numbers, sum_j omega_j P(vector | SNV birth position j), and after every
+//      choice the SNV birth weights omega of every (cluster, segment) whose edge changes the
+//      segment (a copy-number event, or a doubling of a state other than (0, 0)) take a step that
+//      lowers the objective (omega_step). Across a doubling every mutated count doubles exactly. The prior is conditioned on
+//      the SNV being present: divided by sum_j omega_j (1 - P(lost | j)).
 // The loss of a tree is the sum over the samples of the fastppm-CN loss and of the squared
-// error of the calls of states that no clone has.
+// error of the calls of states that no clone has, plus (prior "copy") -sum_i log prior(M_i)
+// - alpha sum log omega.
+//
+// Options of the solves (none changes the problem; see the Scorer constructor and score_ex):
+//   merge_rows: the SNVs of one segment with the same chosen multiplicities are one row of fastppm-CN
+//     with their reads summed (regrouped after every choice). The binomial loss without its constant
+//     binomial coefficients, which fastppm-CN uses, is then the same function of the frequencies; so is the
+//     read-error loss (linear in the reads v and d - v at one probability t).
+//   warm_state: every solve after the first of a tree starts from the full ADMM state of the tree's
+//     previous solve (frequencies, multipliers, y-update starts; rows matched by (segment or SNV,
+//     multiplicities)), and score_ex can keep the final states of the best screened trees and start
+//     their full scores from them.
+//   kappa (score_ex): the penalty factor of every sample given, instead of its prediction.
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <map>
 #include <mutex>
+#include <stdexcept>
+#include <string>
 #include <set>
+#include <memory>
 #include <thread>
+#include <unordered_map>
 #include <tuple>
 #include <vector>
 
@@ -38,14 +68,20 @@ constexpr double INF = std::numeric_limits<double>::infinity();
 
 int allele(const State& st, int h) { return h == 0 ? st.first : st.second; }
 
+// -log t continued below tau by its tangent at tau (fastppm-CN's read-error loss, CopyNumberADMM::snv_row_loss)
+inline double nlog_ext(double t, double tau) { return t >= tau ? -std::log(t) : -std::log(tau) - (t - tau) / tau; }
+
 struct Tree {
     std::vector<int> parent;
     std::vector<std::vector<int>> clusters;                   // clusters on the edge into v
     std::vector<std::vector<std::tuple<int, int, int>>> cn;   // (s, x, y) on the edge into v
+    std::vector<int> dbl;                                     // 1: the edge into v is a doubling
 };
 
-// Mutated copies in a child with xc copies of the allele, given c mutated of xp in its parent.
-std::vector<int> counts(int xp, int xc, int c) {
+// Mutated copies in a child with xc copies of the allele, given c mutated of xp in its parent
+// (across a doubling, dbl: exactly 2c).
+std::vector<int> counts(int xp, int xc, int c, bool dbl) {
+    if (dbl) return {2 * c};
     if (c == 0 || xp == xc) return {c};
     if (c == xp) return {xc};
     std::vector<int> out;
@@ -58,11 +94,55 @@ std::vector<int> counts(int xp, int xc, int c) {
 }
 
 using Assign = std::vector<std::pair<int, int>>;  // (clone, mutated copies)
+using Big = unsigned __int128;
 
-// Port of sapling.cn.tree.snv_options (same options, same order, same cap).
+Big comb(int n, int k) {
+    if (k < 0 || k > n) return 0;
+    Big out = 1;
+    for (int j = 1; j <= k; ++j) out = out * static_cast<Big>(n - k + j) / static_cast<Big>(j);  // exact at every step
+    return out;
+}
+
+Big rising(int x, int m) {
+    Big out = 1;
+    for (int j = 0; j < m; ++j) out *= static_cast<Big>(x + j);
+    return out;
+}
+
+// Port of sapling.cn.tree.transition: P(k2 | k) for an allele going from n to n2 copies with k
+// mutated (hypergeometric for a loss, Polya urn for a gain, 0 terminal), as double(num) / double(den).
+// Across a doubling (dbl): k2 = 2k with probability 1.
+double transition(int n, int n2, int k, int k2, bool dbl) {
+    if (dbl) return k2 == 2 * k ? 1.0 : 0.0;
+    if (k == 0 || n2 == n) return k2 == k ? 1.0 : 0.0;
+    if (n2 > 30) throw std::invalid_argument("copy numbers above 30 are not supported by the prior");
+    Big num, den;
+    if (n2 < n) {
+        num = comb(k, k2) * comb(n - k, n2 - k2);
+        den = comb(n, n2);
+    } else {
+        if (k == n) return k2 == n2 ? 1.0 : 0.0;
+        const int d = n2 - n, j = k2 - k;
+        if (j < 0 || j > d) return 0.0;
+        num = comb(d, j) * rising(k, j) * rising(n - k, d - j);
+        den = rising(n, d);
+    }
+    return static_cast<double>(num) / static_cast<double>(den);
+}
+
+double hit(const State& st, int h) { return static_cast<double>(allele(st, h)) / static_cast<double>(st.first + st.second); }
+
+// An option of an SNV: from the SNV birth positions (before, after) of its edge, and its prior given each.
+struct Entry {
+    bool before = false, after = false;
+    double pb = 0.0, pa = 0.0;
+};
+
+// Port of sapling.cn.tree.snv_option_table (same options, same order, same cap, same priors).
 struct Options {
     const std::vector<State>& st;                 // state of every clone on the segment
     const std::vector<std::vector<int>>& ch;
+    const std::vector<int>& dbl;                  // 1: the edge into the clone is a doubling
     int cap;
 
     // assignments for the strict subtree of x, given c mutated copies of allele h at x
@@ -70,7 +150,7 @@ struct Options {
         std::vector<std::vector<Assign>> per_child;
         for (int y : ch[x]) {
             std::vector<Assign> opts;
-            for (int cy : counts(allele(st[x], h), allele(st[y], h), c)) {
+            for (int cy : counts(allele(st[x], h), allele(st[y], h), c, dbl[y] != 0)) {
                 for (const Assign& rest : below(h, y, cy)) {
                     Assign a{{y, cy}};
                     a.insert(a.end(), rest.begin(), rest.end());
@@ -96,24 +176,40 @@ struct Options {
         return res;
     }
 
-    // multiplicity vectors (over the clones) of an SNV introduced on the edge into w
-    std::vector<std::vector<int>> of(const std::vector<int>& parent, int w, bool event_at_w) const {
+    // multiplicity vectors (over the clones) of an SNV introduced on the edge into w, sorted, with their priors
+    std::map<std::vector<int>, Entry> of(const std::vector<int>& parent, int w, bool event_at_w) const {
         const int k = parent.size(), p = parent[w];
-        std::set<std::vector<int>> vecs;
+        std::map<std::vector<int>, Entry> vecs;
         for (int h = 0; h < 2; ++h) {
-            std::vector<int> starts;
+            std::vector<int> starts, bef;
             if (allele(st[w], h) >= 1) starts.push_back(1);                       // after the change
             if (event_at_w && allele(st[p], h) >= 1)                               // before it
-                for (int c : counts(allele(st[p], h), allele(st[w], h), 1))
-                    if (c >= 1) starts.push_back(c);
+                for (int c : counts(allele(st[p], h), allele(st[w], h), 1, dbl[w] != 0))
+                    if (c >= 1) bef.push_back(c);
+            std::sort(bef.begin(), bef.end());
+            starts.insert(starts.end(), bef.begin(), bef.end());
             std::sort(starts.begin(), starts.end());
             starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
             for (int cw : starts) {
+                const bool is_after = cw == 1 && allele(st[w], h) >= 1;
+                const bool is_before = event_at_w && allele(st[p], h) >= 1 && std::binary_search(bef.begin(), bef.end(), cw);
                 for (const Assign& rest : below(h, w, cw)) {
                     std::vector<int> vec(k, 0);
                     vec[w] = cw;
-                    for (auto [y, cy] : rest) vec[y] = cy;
-                    vecs.insert(std::move(vec));
+                    double pt = 1.0;
+                    for (auto [y, cy] : rest) {
+                        vec[y] = cy;
+                        pt *= transition(allele(st[parent[y]], h), allele(st[y], h), vec[parent[y]], cy, dbl[y] != 0);
+                    }
+                    Entry& e = vecs[vec];
+                    if (is_before) {
+                        e.before = true;
+                        e.pb += hit(st[p], h) * transition(allele(st[p], h), allele(st[w], h), 1, cw, dbl[w] != 0) * pt;
+                    }
+                    if (is_after) {
+                        e.after = true;
+                        e.pa += hit(st[w], h) * pt;
+                    }
                 }
             }
         }
@@ -121,10 +217,40 @@ struct Options {
     }
 };
 
+// The options of a group as score_one and group_loss use them: multiplicity vectors (sorted) and their entries.
+struct OptTable {
+    std::vector<std::vector<int>> O;
+    std::vector<Entry> E;
+};
+
+struct VecHash {
+    size_t operator()(const std::vector<int>& v) const {
+        uint64_t h = 1469598103934665603ULL;
+        for (int x : v) {
+            h ^= static_cast<uint64_t>(static_cast<uint32_t>(x)) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            h *= 1099511628211ULL;
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
 struct Result {
     double loss = INF, lower = INF;
     std::vector<std::vector<double>> u;  // P x k
     std::vector<std::vector<int>> M;     // n x k, the multiplicities the usages were fitted to
+    std::vector<double> kappa;           // P, of the last solve (empty: no solve)
+    long iterations = 0, solves = 0;     // ADMM iterations and solves of fastppm-CN
+};
+
+// ADMM state of one solve of a tree (one sample), with the key of every SNV row to match rows across solves.
+struct SampleState {
+    int width = 0;                       // key length: 1 + k
+    std::vector<int> keys;               // rows x width: (segment, or SNV for unmerged rows; multiplicities)
+    CopyNumberADMM::WarmState w;         // multipliers: SNV rows, then the state rows
+    int snv_rows = 0;
+};
+struct TreeState {
+    std::vector<SampleState> s;          // per sample
 };
 
 class Scorer {
@@ -136,9 +262,13 @@ public:
            std::vector<std::vector<std::vector<Call>>> calls,
            std::vector<std::vector<double>> chat,
            std::vector<std::vector<double>> weight,
-           double kappa, double eps, int threads, int cap)
+           double kappa, double eps, int threads, int cap, const std::string& prior, double alpha,
+           bool merge_rows, bool warm_state, bool merge_clip, double error_rate)
         : calls_(std::move(calls)), chat_(std::move(chat)), weight_(std::move(weight)),
-          kappa_(kappa), eps_(eps), threads_(std::max(1, threads)), cap_(cap) {
+          kappa_(kappa), eps_(eps), threads_(std::max(1, threads)), cap_(cap), prior_(prior == "copy"), alpha_(alpha),
+          merge_rows_(merge_rows), warm_state_(warm_state), merge_clip_(merge_clip), nu_(error_rate) {
+        if (prior != "copy" && prior != "none") throw std::invalid_argument("prior must be 'copy' or 'none'");
+        if (!(nu_ >= 0.0 && nu_ < 0.5)) throw std::invalid_argument("error_rate must be in [0, 1/2)");
         n_ = seg.size();
         if (variant.ndim() != 2 || variant.shape(0) != n_ || total.ndim() != 2 || total.shape(0) != n_ || cluster.size() != n_)
             throw std::invalid_argument("variant and total must be (SNVs x samples), cluster one entry per SNV");
@@ -147,8 +277,8 @@ public:
             throw std::invalid_argument("every input needs one entry per sample");
         S_ = calls_[0].size();
         seg_.assign(seg.data(), seg.data() + n_);
-        V_.assign(P_, std::vector<int>(n_));
-        D_.assign(P_, std::vector<int>(n_));
+        V_.assign(P_, std::vector<double>(n_));
+        D_.assign(P_, std::vector<double>(n_));
         for (int i = 0; i < n_; ++i)
             for (int p = 0; p < P_; ++p) {
                 V_[p][i] = variant.data()[i * P_ + p];
@@ -158,51 +288,632 @@ public:
         for (int i = 0; i < n_; ++i) C = std::max(C, cluster.data()[i] + 1);
         groups_.assign(C, std::vector<std::vector<int>>(S_));
         for (int i = 0; i < n_; ++i) groups_[cluster.data()[i]][seg_[i]].push_back(i);
+        // reads of every group's SNVs, contiguous (SNV-major, then sample): the multiplicity choice reads them in order
+        gv_.assign(C, std::vector<std::vector<double>>(S_));
+        gr_.assign(C, std::vector<std::vector<double>>(S_));
+        for (int c = 0; c < C; ++c)
+            for (int s = 0; s < S_; ++s) {
+                const auto& idx = groups_[c][s];
+                gv_[c][s].resize(idx.size() * P_);
+                gr_[c][s].resize(idx.size() * P_);
+                for (size_t q = 0; q < idx.size(); ++q)
+                    for (int p = 0; p < P_; ++p) {
+                        gv_[c][s][q * P_ + p] = V_[p][idx[q]];
+                        gr_[c][s][q * P_ + p] = D_[p][idx[q]] - V_[p][idx[q]];
+                    }
+            }
     }
 
+    // (parent, clusters, copy-number events, doubling flags)
+    using TreeArg = std::tuple<std::vector<int>, std::vector<std::vector<int>>, std::vector<std::vector<std::tuple<int, int, int>>>,
+                               std::vector<int>>;
+
     // Scores trees (each (parent, clusters, cn)) from usages u0 (each P x k).
-    py::tuple score(const std::vector<std::tuple<std::vector<int>, std::vector<std::vector<int>>, std::vector<std::vector<std::tuple<int, int, int>>>>>& trees,
+    py::tuple score(const std::vector<TreeArg>& trees,
                     const std::vector<py::array_t<double, py::array::c_style | py::array::forcecast>>& u0, int rounds,
                     int max_iterations, bool multiplicities) {
+        std::vector<Tree> ts;
+        std::vector<std::vector<std::vector<double>>> us;
+        read_trees(trees, u0, ts, us);
+        const int T = ts.size();
+        std::vector<Result> res(T);
+        run(ts, us, rounds, max_iterations, {}, {}, 0, multiplicities, res, nullptr);
+        py::array_t<double> loss(T), lower(T);
+        py::list u;
+        fill_common(ts, us, res, loss, lower, u);
+        if (!multiplicities) return py::make_tuple(loss, lower, u);
+        return py::make_tuple(loss, lower, u, multiplicities_of(ts, res));
+    }
+
+    // score with the options of a search: states (None or, per tree, None or a State of an earlier score_ex of
+    // the same tree) to start from; kappa (None or, per tree, None or one value per sample; NaN or <= 0:
+    // predicted) instead of the prediction; keep_states: the final states of the keep_states trees of lowest
+    // loss (ties by index) are returned. Returns dict(loss, lower, u, kappa (T x P, of the last solve), states
+    // (per tree, a State or None)[, M]).
+    py::dict score_ex(const std::vector<TreeArg>& trees,
+                      const std::vector<py::array_t<double, py::array::c_style | py::array::forcecast>>& u0, int rounds,
+                      int max_iterations, py::object states, py::object kappa, int keep_states, bool multiplicities) {
+        std::vector<Tree> ts;
+        std::vector<std::vector<std::vector<double>>> us;
+        read_trees(trees, u0, ts, us);
+        const int T = ts.size();
+        std::vector<std::shared_ptr<const TreeState>> init;
+        if (!states.is_none()) {
+            auto lst = states.cast<py::list>();
+            if (static_cast<int>(lst.size()) != T) throw std::invalid_argument("states: one entry per tree");
+            init.resize(T);
+            for (int t = 0; t < T; ++t)
+                if (!lst[t].is_none()) init[t] = lst[t].cast<std::shared_ptr<TreeState>>();
+        }
+        std::vector<std::vector<double>> kin;
+        if (!kappa.is_none()) {
+            auto lst = kappa.cast<py::list>();
+            if (static_cast<int>(lst.size()) != T) throw std::invalid_argument("kappa: one entry per tree");
+            kin.resize(T);
+            for (int t = 0; t < T; ++t) {
+                if (lst[t].is_none()) continue;
+                kin[t] = lst[t].cast<std::vector<double>>();
+                if (static_cast<int>(kin[t].size()) != P_) throw std::invalid_argument("kappa: one value per sample");
+            }
+        }
+        std::vector<Result> res(T);
+        std::vector<std::shared_ptr<TreeState>> out(T);
+        run(ts, us, rounds, max_iterations, init, kin, keep_states, multiplicities, res, &out);
+        py::array_t<double> loss(T), lower(T);
+        py::list u;
+        fill_common(ts, us, res, loss, lower, u);
+        py::array_t<double> ka({T, P_});
+        for (int t = 0; t < T; ++t)
+            for (int p = 0; p < P_; ++p)
+                ka.mutable_data()[t * P_ + p] = res[t].kappa.empty() ? std::numeric_limits<double>::quiet_NaN() : res[t].kappa[p];
+        py::array_t<long> its(T), sol(T);
+        for (int t = 0; t < T; ++t) {
+            its.mutable_data()[t] = res[t].iterations;
+            sol.mutable_data()[t] = res[t].solves;
+        }
+        py::list st;
+        for (int t = 0; t < T; ++t) {
+            if (out[t]) st.append(py::cast(out[t])); else st.append(py::none());
+        }
+        py::dict d;
+        d["loss"] = loss;
+        d["lower"] = lower;
+        d["u"] = u;
+        d["kappa"] = ka;
+        d["states"] = st;
+        d["iterations"] = its;
+        d["solves"] = sol;
+        if (multiplicities) d["M"] = multiplicities_of(ts, res);
+        return d;
+    }
+
+    // seconds spent in score_one, summed over threads: states, option tables and priors, missing-state terms,
+    // multiplicity choice, omega update, row building (merge, keys), per-sample instance and warm-state setup,
+    // fastppm-CN solve, state keeping, rest
+    // option cache: on/off, the number of entries at which it is cleared; returns (hits, misses, entries)
+    py::tuple set_option_cache(bool on, long size) {
+        std::lock_guard<std::mutex> lock(oc_mutex_);
+        option_cache_ = on;
+        option_cache_size_ = std::max(1L, size);
+        oc_.clear();
+        return py::make_tuple(oc_hits_, oc_misses_, oc_.size());
+    }
+    py::tuple option_cache_stats() {
+        std::lock_guard<std::mutex> lock(oc_mutex_);
+        return py::make_tuple(oc_hits_, oc_misses_, oc_.size());
+    }
+
+    py::dict timers(bool reset) {
+        static const char* names[NT] = {"states", "options", "missing", "choose", "omega", "rows", "instance", "solve", "keep", "rest", "solve_setup"};
+        py::dict d;
+        for (int j = 0; j < NT; ++j) {
+            d[names[j]] = tm_[j].load() * 1e-9;
+            if (reset) tm_[j] = 0;
+        }
+        return d;
+    }
+
+    // ------------------------------------------------------------ segment step (fixed usages)
+    //
+    // At fixed usages u (all samples), the loss of a tree is a sum over the segments s of the segment loss L_s:
+    // the SNV row losses of the SNVs on s (fastppm-CN's row loss at y = m(x, i) . u_p, every sample), the squared
+    // error of the state fractions of s (states of the tree on s and called states that no clone has), and (prior
+    // "copy") -sum log prior(M_i) over the SNVs on s and -alpha sum log omega over the groups (c, s). No term of
+    // the loss is left outside the segments. A copy-number event on s changes only L_s.
+    //
+    // The multiplicities of the SNVs on s are chosen at u as score_one chooses them (MAP with the prior), with the
+    // SNV birth weights omega of the groups (c, s) refitted at u as a score refits them: from the uniform start, up to
+    // `rounds` times (choose M, omega_step) or until no multiplicity changes. Given M (and omega), L_s is evaluated
+    // at them instead.
+
+    // L_s of every segment at fixed u (P x k). M: None or (SNVs x clones), the multiplicities to evaluate; omega:
+    // None or {(c, s): omega_before} of every group whose edge changes its segment (needed with M and the prior).
+    py::array_t<double> segment_losses(const TreeArg& tree, py::array_t<double, py::array::c_style | py::array::forcecast> u,
+                                       int rounds, py::object M, py::object omega) {
+        Tree tr;
+        std::vector<std::vector<double>> uu;
+        read_one(tree, u, tr, uu);
+        const int k = tr.parent.size();
+        std::vector<std::vector<int>> Mg;
+        if (!M.is_none()) {
+            auto a = M.cast<py::array_t<int, py::array::c_style | py::array::forcecast>>();
+            if (a.ndim() != 2 || a.shape(0) != n_ || a.shape(1) != k) throw std::invalid_argument("M must be (SNVs x clones)");
+            Mg.assign(n_, std::vector<int>(k));
+            for (int i = 0; i < n_; ++i)
+                for (int v = 0; v < k; ++v) Mg[i][v] = a.data()[i * k + v];
+        }
+        std::map<std::pair<int, int>, double> om;
+        if (!omega.is_none()) om = omega.cast<std::map<std::pair<int, int>, double>>();
+        if (!Mg.empty() && prior_ && omega.is_none()) throw std::invalid_argument("with M and the prior, omega is needed");
+        const SegTree ctx = seg_tree(tr);
+        std::vector<double> out(S_);
+        parallel_for(S_, [&](int s) {
+            out[s] = seg_loss(tr, ctx, s, seg_config(tr, s), uu, rounds, Mg.empty() ? nullptr : &Mg, Mg.empty() ? nullptr : &om);
+        });
+        py::array_t<double> a(S_);
+        std::copy(out.begin(), out.end(), a.mutable_data());
+        return a;
+    }
+
+    // L_s of many (tree, u, s) at fixed u, multiplicities and omega fitted at u (in parallel over the items): the
+    // pre-screen of growth extensions whose new clone carries a lone copy-number event on s, whose other segment
+    // losses equal those of the tree extended at its usages.
+    py::array_t<double> segment_loss_batch(const std::vector<TreeArg>& trees,
+                                           const std::vector<py::array_t<double, py::array::c_style | py::array::forcecast>>& u,
+                                           const std::vector<int>& segs, int rounds) {
+        std::vector<Tree> ts;
+        std::vector<std::vector<std::vector<double>>> us;
+        read_trees(trees, u, ts, us);
+        const int T = ts.size();
+        if (static_cast<int>(segs.size()) != T) throw std::invalid_argument("segs: one segment per tree");
+        for (int s : segs)
+            if (s < 0 || s >= S_) throw std::invalid_argument("segs: segment out of range");
+        std::vector<double> out(T);
+        parallel_for(T, [&](int t) {
+            const SegTree ctx = seg_tree(ts[t]);
+            out[t] = seg_loss(ts[t], ctx, segs[t], seg_config(ts[t], segs[t]), us[t], rounds);
+        });
+        py::array_t<double> a(T);
+        std::copy(out.begin(), out.end(), a.mutable_data());
+        return a;
+    }
+
+    // L_c of every cluster at fixed u: the loss of its SNVs (rows and prior, summed over its groups (c, s)); 0 for a
+    // cluster not on the tree. The loss at u is sum_c L_c plus the state-fraction terms. M, omega: as segment_losses.
+    py::array_t<double> cluster_losses(const TreeArg& tree, py::array_t<double, py::array::c_style | py::array::forcecast> u,
+                                       int rounds, py::object M, py::object omega) {
+        Tree tr;
+        std::vector<std::vector<double>> uu;
+        read_one(tree, u, tr, uu);
+        const int k = tr.parent.size(), C = groups_.size();
+        std::vector<std::vector<int>> Mg;
+        if (!M.is_none()) {
+            auto a = M.cast<py::array_t<int, py::array::c_style | py::array::forcecast>>();
+            if (a.ndim() != 2 || a.shape(0) != n_ || a.shape(1) != k) throw std::invalid_argument("M must be (SNVs x clones)");
+            Mg.assign(n_, std::vector<int>(k));
+            for (int i = 0; i < n_; ++i)
+                for (int v = 0; v < k; ++v) Mg[i][v] = a.data()[i * k + v];
+        }
+        std::map<std::pair<int, int>, double> om;
+        if (!omega.is_none()) om = omega.cast<std::map<std::pair<int, int>, double>>();
+        if (!Mg.empty() && prior_ && omega.is_none()) throw std::invalid_argument("with M and the prior, omega is needed");
+        const SegTree ctx = seg_tree(tr);
+        std::vector<std::vector<State>> st;
+        std::vector<std::vector<char>> change;
+        all_states(tr, ctx, st, change);
+        std::vector<int> home(C, -1);
+        for (int v = 1; v < k; ++v)
+            for (int cl : tr.clusters[v]) home.at(cl) = v;
+        std::vector<double> out(C, 0.0);
+        parallel_for(C, [&](int cl) {
+            if (home[cl] >= 0)
+                out[cl] = cluster_loss(tr, ctx, st, change, cl, home[cl], uu, rounds, Mg.empty() ? nullptr : &Mg,
+                                       Mg.empty() ? nullptr : &om);
+        });
+        py::array_t<double> a(C);
+        std::copy(out.begin(), out.end(), a.mutable_data());
+        return a;
+    }
+
+    // One pass of the cluster step at fixed u: for every cluster c on the tree (in parallel), L_c at every other
+    // non-root clone, if c's clone keeps another event (a cluster, a copy-number event or a doubling) and c has SNVs.
+    // Returns [(c, clone of c, L_c there, best L_c, its clone or -1 when no target lowers L_c), ...].
+    py::list cluster_pass(const TreeArg& tree, py::array_t<double, py::array::c_style | py::array::forcecast> u, int rounds) {
+        Tree tr;
+        std::vector<std::vector<double>> uu;
+        read_one(tree, u, tr, uu);
+        const int k = tr.parent.size(), C = groups_.size();
+        const SegTree ctx = seg_tree(tr);
+        std::vector<std::vector<State>> st;
+        std::vector<std::vector<char>> change;
+        all_states(tr, ctx, st, change);
+        std::vector<int> home(C, -1);
+        for (int v = 1; v < k; ++v)
+            for (int cl : tr.clusters[v]) home.at(cl) = v;
+        std::vector<double> base(C, INF), best(C, INF);
+        std::vector<int> target(C, -1);
+        parallel_for(C, [&](int cl) {
+            const int w = home[cl];
+            if (w < 0) return;
+            base[cl] = best[cl] = cluster_loss(tr, ctx, st, change, cl, w, uu, rounds);
+            bool has = false;
+            for (int s = 0; s < S_ && !has; ++s) has = !groups_[cl][s].empty();
+            const bool movable = tr.clusters[w].size() > 1 || !tr.cn[w].empty() || tr.dbl[w];
+            if (!has || !movable) return;
+            const double tol = 1e-12 * std::max(1.0, std::abs(base[cl]));
+            for (int x = 1; x < k; ++x) {
+                if (x == w) continue;
+                const double L = cluster_loss(tr, ctx, st, change, cl, x, uu, rounds);
+                if (L < best[cl] - tol) {
+                    best[cl] = L;
+                    target[cl] = x;
+                }
+            }
+        });
+        py::list out;
+        for (int cl = 0; cl < C; ++cl)
+            if (home[cl] >= 0) out.append(py::make_tuple(cl, home[cl], base[cl], best[cl], target[cl]));
+        return out;
+    }
+
+    // The pre-screen of the growth extensions whose new clone carries a lone copy-number event, without building them
+    // in Python. items: (s, x, y, from, region) per event (s, (x, y)): from the clone that carries it in the tree (it
+    // is moved; -1: not in the tree), region the clone of the doubling whose region the new clone must lie in (-1:
+    // above every doubling) or -2 (anywhere). The extensions are those of Tree.remove + Tree.expand (new clone k: a
+    // leaf under every clone p, or splitting every edge p -> v; in that order), skipped when the event is its clone's
+    // only event (moving it does not add a clone), kept when valid on s (the other segments keep their validity). At
+    // the usages of expand (a leaf takes half of u_p, a split clone 0) and, for every share a in `shares`, with the new
+    // clone taking a of u_p + u_new and p the rest, L_s is computed (multiplicities and omega fitted at u); the least
+    // over the shares is returned with its share. Returns [(item, kind 0 leaf / 1 split, p, v, L_s, share), ...] in
+    // the order of the items and of expand's targets.
+    py::list prescreen_extensions(const TreeArg& tree, py::array_t<double, py::array::c_style | py::array::forcecast> u,
+                                  const std::vector<std::tuple<int, int, int, int, int>>& items, const std::vector<double>& shares,
+                                  bool expand_share, int rounds) {
+        Tree tr;
+        std::vector<std::vector<double>> uu;
+        read_one(tree, u, tr, uu);
+        const int k = tr.parent.size(), I = items.size();
+        const SegTree ctx = seg_tree(tr);
+        struct Out { int item, kind, p, v; double L, a; };
+        std::vector<std::vector<Out>> res(I);
+        parallel_for(I, [&](int it) {
+            auto [s, x, y, from, region] = items[it];
+            if (s < 0 || s >= S_) throw std::invalid_argument("prescreen: segment out of range");
+            std::vector<State> ev = seg_config(tr, s);
+            if (from >= 0) {
+                if (ev[from] != State{x, y}) throw std::invalid_argument("prescreen: the event is not on clone `from`");
+                const int others = static_cast<int>(tr.clusters[from].size()) + static_cast<int>(tr.cn[from].size()) - 1 + (tr.dbl[from] ? 1 : 0);
+                if (others == 0) return;  // its clone would be contracted
+                ev[from] = {-1, -1};
+            }
+            // the extended tree: clone k appended (parent and children set per target)
+            Tree ext{tr.parent, tr.clusters, {}, tr.dbl};
+            ext.parent.push_back(0);
+            ext.clusters.push_back({});
+            ext.dbl.push_back(0);
+            ext.cn.assign(k + 1, {});
+            std::vector<State> ev2(ev);
+            ev2.push_back({x, y});
+            std::vector<State> st;
+            std::vector<char> change;
+            std::vector<std::vector<double>> u2(P_, std::vector<double>(k + 1));
+            auto target = [&](int kind, int p, int v) {
+                if (region != -2 && ctx.region[p] != region) return;
+                ext.parent[k] = p;
+                if (kind == 1) ext.parent[v] = k;
+                const SegTree c2 = seg_tree(ext);
+                seg_states(ext, c2, ev2, st, change);
+                if (seg_valid(ext, c2, ev2, st)) {
+                    double best = INF, ba = 0.0;
+                    bool first = true;
+                    auto eval = [&](double a, bool exp) {
+                        for (int q = 0; q < P_; ++q) {
+                            std::copy(uu[q].begin(), uu[q].end(), u2[q].begin());
+                            if (exp) {  // as Tree.expand_at
+                                if (kind == 0) { u2[q][k] = uu[q][p] / 2; u2[q][p] = uu[q][p] / 2; }
+                                else u2[q][k] = 0.0;
+                            } else {
+                                double tot = kind == 0 ? uu[q][p] / 2 + uu[q][p] / 2 : uu[q][p] + 0.0;
+                                u2[q][k] = a * tot;
+                                u2[q][p] = (1.0 - a) * tot;
+                            }
+                        }
+                        const double L = seg_loss(ext, c2, s, ev2, u2, rounds);
+                        if (first || L < best) {  // the first least (np.argmin)
+                            best = L;
+                            ba = exp ? -1.0 : a;
+                            first = false;
+                        }
+                    };
+                    if (expand_share) eval(0.0, true);
+                    for (double a : shares) eval(a, false);
+                    res[it].push_back({it, kind, p, v, best, ba});
+                }
+                if (kind == 1) ext.parent[v] = tr.parent[v];
+            };
+            for (int p = 0; p < k; ++p) {
+                target(0, p, -1);
+                for (int v : ctx.ch[p]) target(1, p, v);
+            }
+        });
+        py::list out;
+        for (int it = 0; it < I; ++it)
+            for (const Out& o : res[it]) out.append(py::make_tuple(o.item, o.kind, o.p, o.v, o.L, o.a));
+        return out;
+    }
+
+    // The pre-screen of the growth extensions whose new clone carries one SNV cluster: for every cluster c of
+    // `clusters` whose clone keeps another event (else moving it does not add a clone), c moved to a new clone k, a
+    // leaf under every clone p or splitting every edge p -> v (the order of Tree.expand). The new clone has the
+    // states of p and no change on any segment, so at usages where it takes a share of u_p (p the rest) every other
+    // cluster's rows and every state fraction keep their loss: only L_c changes. L_c at the usages of expand and/or
+    // every share in `shares` (the least, with its share). Returns [(c, kind 0 leaf / 1 split, p, v, L_c, share
+    // (-1: expand)), ...] in the order of `clusters` and of the targets.
+    py::list prescreen_cluster_extensions(const TreeArg& tree, py::array_t<double, py::array::c_style | py::array::forcecast> u,
+                                          const std::vector<int>& clusters, const std::vector<double>& shares, bool expand_share,
+                                          int rounds) {
+        Tree tr;
+        std::vector<std::vector<double>> uu;
+        read_one(tree, u, tr, uu);
+        const int k = tr.parent.size(), C = groups_.size();
+        const SegTree ctx = seg_tree(tr);
+        std::vector<std::vector<State>> st;
+        std::vector<std::vector<char>> change;
+        all_states(tr, ctx, st, change);
+        std::vector<int> home(C, -1);
+        for (int v = 1; v < k; ++v)
+            for (int cl : tr.clusters[v]) home.at(cl) = v;
+        struct Job { int cl, kind, p, v; };
+        std::vector<Job> jobs;
+        for (int cl : clusters) {
+            if (cl < 0 || cl >= C || home[cl] < 0) throw std::invalid_argument("prescreen: cluster not on the tree");
+            const int w = home[cl];
+            if (tr.clusters[w].size() + tr.cn[w].size() + (tr.dbl[w] ? 1 : 0) <= 1) continue;
+            for (int p = 0; p < k; ++p) {
+                jobs.push_back({cl, 0, p, -1});
+                for (int v : ctx.ch[p]) jobs.push_back({cl, 1, p, v});
+            }
+        }
+        const int J = jobs.size();
+        std::vector<double> L(J), A(J);
+        parallel_for(J, [&](int j) {
+            const Job& jb = jobs[j];
+            Tree ext{tr.parent, tr.clusters, {}, tr.dbl};
+            ext.clusters[home[jb.cl]].erase(std::find(ext.clusters[home[jb.cl]].begin(), ext.clusters[home[jb.cl]].end(), jb.cl));
+            ext.parent.push_back(jb.p);
+            ext.clusters.push_back({jb.cl});
+            ext.dbl.push_back(0);
+            ext.cn.assign(k + 1, {});
+            if (jb.kind == 1) ext.parent[jb.v] = k;
+            const SegTree c2 = seg_tree(ext);
+            std::vector<std::vector<double>> u2(P_, std::vector<double>(k + 1));
+            double best = INF, ba = 0.0;
+            bool first = true;
+            auto eval = [&](double a, bool exp) {
+                for (int q = 0; q < P_; ++q) {
+                    std::copy(uu[q].begin(), uu[q].end(), u2[q].begin());
+                    if (exp) {  // as Tree.expand_at
+                        if (jb.kind == 0) { u2[q][k] = uu[q][jb.p] / 2; u2[q][jb.p] = uu[q][jb.p] / 2; }
+                        else u2[q][k] = 0.0;
+                    } else {
+                        const double tot = jb.kind == 0 ? uu[q][jb.p] / 2 + uu[q][jb.p] / 2 : uu[q][jb.p] + 0.0;
+                        u2[q][k] = a * tot;
+                        u2[q][jb.p] = (1.0 - a) * tot;
+                    }
+                }
+                double x = 0.0;
+                std::vector<State> s2;
+                std::vector<char> ch2;
+                for (int s = 0; s < S_ && std::isfinite(x); ++s) {
+                    if (groups_[jb.cl][s].empty()) continue;
+                    s2 = st[s];
+                    s2.push_back(st[s][jb.p]);
+                    ch2 = change[s];
+                    ch2.push_back(0);
+                    x += group_loss(ext, c2, s2, ch2, k, jb.cl, s, u2, rounds);
+                }
+                if (!std::isfinite(x)) x = INF;
+                if (first || x < best) {
+                    best = x;
+                    ba = exp ? -1.0 : a;
+                    first = false;
+                }
+            };
+            if (expand_share) eval(0.0, true);
+            for (double a : shares) eval(a, false);
+            L[j] = best;
+            A[j] = ba;
+        });
+        py::list out;
+        for (int j = 0; j < J; ++j) out.append(py::make_tuple(jobs[j].cl, jobs[j].kind, jobs[j].p, jobs[j].v, L[j], A[j]));
+        return out;
+    }
+
+    // One pass of the segment step at fixed u: for every segment s independently (in parallel), the best of the
+    // moves of the copy-number events of s (move one event to another clone, drop one, change the state of one, add
+    // one state of add_states[s] not yet an event of the target's region) is applied while it lowers L_s, at most
+    // max_moves times. An event leaves a clone only if the clone keeps another event (a cluster, or a copy-number
+    // event on another segment), so the clones stay; every result passes the validity rules on s (no event on a
+    // doubling edge, a change at every event, no regained allele, each (s, B) once per region). Returns, per
+    // segment, (s, L_s before, L_s after, moves, [(clone, x, y), ...] the events of s after).
+    py::list segment_pass(const TreeArg& tree, py::array_t<double, py::array::c_style | py::array::forcecast> u,
+                          const std::vector<std::vector<std::pair<int, int>>>& add_states, int rounds, int max_moves) {
+        Tree tr;
+        std::vector<std::vector<double>> uu;
+        read_one(tree, u, tr, uu);
+        if (static_cast<int>(add_states.size()) != S_) throw std::invalid_argument("add_states: one list per segment");
+        const SegTree ctx = seg_tree(tr);
+        std::vector<SegResult> res(S_);
+        parallel_for(S_, [&](int s) { res[s] = seg_search(tr, ctx, s, uu, add_states[s], rounds, max_moves); });
+        py::list out;
+        for (int s = 0; s < S_; ++s) {
+            py::list ev;
+            for (int v = 0; v < ctx.k; ++v)
+                if (res[s].ev[v].first >= 0) ev.append(py::make_tuple(v, res[s].ev[v].first, res[s].ev[v].second));
+            out.append(py::make_tuple(s, res[s].base, res[s].best, res[s].moves, ev));
+        }
+        return out;
+    }
+
+    // recurrence on: a copy-number state may be set by several events of one segment (anywhere in the tree); off: each
+    // (s, B) at most once per region (the default)
+    void set_recurrence(bool on) { recurrence_ = on; }
+    bool recurrence() const { return recurrence_; }
+
+    // One pass of the segment step under a budget of events, at fixed u, for every segment s (in parallel):
+    //   1. count-neutral moves (move one event of s to a clone without an event on s, change the state of one to a
+    //      state of add_states[s] or a state on s), the best applied while it lowers L_s, at most max_moves times;
+    //      the states on s: those set by events of s, or (wide_states) the states of every clone on s, which adds (1, 1)
+    //      (a return to the normal state) and the states reached by a doubling;
+    //   2. from there, the add sequence: the best add of an event (s, B) on a clone w without an event on s, B a state of
+    //      add_states[s] not on s (every w, L_s computed) or a state on s (a parallel event: every (B, w) pre-screened by
+    //      the state-fraction term of L_s alone, the best m computed), applied, then the next, up to add_seq adds;
+    //   3. from the result of 1, the removal sequence: the least L_s over dropping one event of s and merging two events
+    //      of s with one state into one at their lowest common ancestor (not the root, not a doubling edge, without an
+    //      event on s), applied, then the next, up to rm_seq removals.
+    // An event leaves a clone only if the clone keeps another event, unless allow_empty. Every result passes seg_valid.
+    // Returns per segment (s, L_s, L_s after 1, moves of 1, events after 1, [(L_s, kind, events)] of 2,
+    // [(L_s, kind, events)] of 3, parallel adds pre-screened, parallel adds computed); events as [(clone, x, y), ...].
+    py::list segment_budget_pass(const TreeArg& tree, py::array_t<double, py::array::c_style | py::array::forcecast> u,
+                                 const std::vector<std::vector<std::pair<int, int>>>& add_states, int rounds, int max_moves,
+                                 int m, bool allow_empty, int add_seq, int rm_seq, bool wide_states) {
+        Tree tr;
+        std::vector<std::vector<double>> uu;
+        read_one(tree, u, tr, uu);
+        if (static_cast<int>(add_states.size()) != S_) throw std::invalid_argument("add_states: one list per segment");
+        const SegTree ctx = seg_tree(tr);
+        std::vector<BudgetSeg> res(S_);
+        parallel_for(S_, [&](int s) { res[s] = seg_budget(tr, ctx, s, uu, add_states[s], rounds, max_moves, m, allow_empty, add_seq, rm_seq, wide_states); });
+        auto evl = [&](const std::vector<State>& ev) {
+            py::list l;
+            for (int v = 0; v < ctx.k; ++v)
+                if (ev[v].first >= 0) l.append(py::make_tuple(v, ev[v].first, ev[v].second));
+            return l;
+        };
+        py::list out;
+        for (int s = 0; s < S_; ++s) {
+            const BudgetSeg& b = res[s];
+            py::list ad, rm;
+            for (size_t j = 0; j < b.add_L.size(); ++j) ad.append(py::make_tuple(b.add_L[j], b.add_kind[j], evl(b.add_ev[j])));
+            for (size_t j = 0; j < b.rm_L.size(); ++j) rm.append(py::make_tuple(b.rm_L[j], b.rm_kind[j], evl(b.rm_ev[j])));
+            out.append(py::make_tuple(s, b.base, b.neutral, b.moves, evl(b.ev), ad, rm, b.screened, b.evaluated));
+        }
+        return out;
+    }
+
+    // The state-fraction term of L_s for every segment at fixed u (the part of L_s without SNVs).
+    py::array_t<double> frac_losses(const TreeArg& tree, py::array_t<double, py::array::c_style | py::array::forcecast> u) {
+        Tree tr;
+        std::vector<std::vector<double>> uu;
+        read_one(tree, u, tr, uu);
+        const SegTree ctx = seg_tree(tr);
+        py::array_t<double> a(S_);
+        std::vector<State> st;
+        std::vector<char> change;
+        for (int s = 0; s < S_; ++s) {
+            seg_states(tr, ctx, seg_config(tr, s), st, change);
+            a.mutable_data()[s] = frac_loss(s, st, uu);
+        }
+        return a;
+    }
+
+private:
+    int n_, P_, S_;
+    std::vector<int> seg_;
+    std::vector<std::vector<double>> V_, D_;                  // [p][i], integer read counts
+    std::vector<std::vector<std::vector<int>>> groups_;       // [cluster][segment] -> SNVs
+    std::vector<std::vector<std::vector<double>>> gv_, gr_;   // [cluster][segment] -> v, d - v of its SNVs (q * P + p)
+    std::vector<std::vector<std::vector<Call>>> calls_;       // [p][s]
+    std::vector<std::vector<double>> chat_, weight_;          // [p][s]
+    double kappa_, eps_;
+    int threads_, cap_;
+    bool prior_;
+    double alpha_;
+    bool merge_rows_, warm_state_, merge_clip_;
+    double nu_;                                               // read-error rate (0: the binomial loss)
+    bool recurrence_ = false;                                 // a state may be set by several events of a segment
+    // option tables by key (table_of); cleared when it reaches option_cache_size_ entries
+    bool option_cache_ = true;
+    long option_cache_size_ = 200000;
+    mutable std::mutex oc_mutex_;
+    mutable std::unordered_map<std::vector<int>, std::shared_ptr<const OptTable>, VecHash> oc_;
+    mutable long oc_hits_ = 0, oc_misses_ = 0;
+    // profile timers of score_one (ns, summed over threads): see Scorer.timers
+    static constexpr int NT = 11;
+    mutable std::atomic<long long> tm_[NT] = {};
+    static long long now_ns() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void read_trees(const std::vector<TreeArg>& trees, const std::vector<py::array_t<double, py::array::c_style | py::array::forcecast>>& u0,
+                    std::vector<Tree>& ts, std::vector<std::vector<std::vector<double>>>& us) const {
         const int T = trees.size();
         if (static_cast<int>(u0.size()) != T) throw std::invalid_argument("one u0 per tree");
-        std::vector<Tree> ts(T);
-        std::vector<std::vector<std::vector<double>>> us(T);
+        ts.resize(T);
+        us.resize(T);
         for (int t = 0; t < T; ++t) {
-            auto& [par, cl, cn] = trees[t];
-            ts[t] = Tree{par, cl, cn};
+            auto& [par, cl, cn, db] = trees[t];
+            ts[t] = Tree{par, cl, cn, db};
             const int k = par.size();
+            if (static_cast<int>(cl.size()) != k || static_cast<int>(cn.size()) != k || static_cast<int>(db.size()) != k)
+                throw std::invalid_argument("clusters, cn and doubling flags need one entry per clone");
             if (u0[t].ndim() != 2 || u0[t].shape(0) != P_ || u0[t].shape(1) != k) throw std::invalid_argument("u0 must be (samples x clones)");
             us[t].assign(P_, std::vector<double>(k));
             for (int p = 0; p < P_; ++p)
                 for (int v = 0; v < k; ++v) us[t][p][v] = u0[t].data()[p * k + v];
         }
-        std::vector<Result> res(T);
-        {
-            py::gil_scoped_release release;
-            std::atomic<int> next{0};
-            std::exception_ptr error;
-            std::mutex error_mutex;
-            auto work = [&]() {
-                for (int t; (t = next++) < T;) {
-                    try {
-                        res[t] = score_one(ts[t], us[t], rounds, max_iterations);
-                    } catch (...) {
-                        std::lock_guard<std::mutex> lock(error_mutex);
-                        if (!error) error = std::current_exception();
-                        next = T;
+    }
+
+    // scores every tree on the pool of threads; with out, keeps the final states of the keep best trees
+    void run(const std::vector<Tree>& ts, const std::vector<std::vector<std::vector<double>>>& us, int rounds, int max_iterations,
+             const std::vector<std::shared_ptr<const TreeState>>& init, const std::vector<std::vector<double>>& kin, int keep,
+             bool want_M, std::vector<Result>& res, std::vector<std::shared_ptr<TreeState>>* out) const {
+        const int T = ts.size();
+        py::gil_scoped_release release;
+        std::atomic<int> next{0};
+        std::exception_ptr error;
+        std::mutex error_mutex, keep_mutex;
+        std::vector<std::pair<double, int>> heap;  // max-heap of the kept (loss, tree)
+        auto work = [&]() {
+            for (int t; (t = next++) < T;) {
+                try {
+                    const bool want = out && keep > 0 && warm_state_;
+                    std::shared_ptr<TreeState> st = want ? std::make_shared<TreeState>() : nullptr;
+                    res[t] = score_one(ts[t], us[t], rounds, max_iterations, init.empty() ? nullptr : init[t].get(),
+                                       st.get(), kin.empty() || kin[t].empty() ? nullptr : &kin[t], want_M);
+                    if (want && std::isfinite(res[t].loss) && !st->s.empty()) {
+                        std::lock_guard<std::mutex> lock(keep_mutex);
+                        const std::pair<double, int> key{res[t].loss, t};
+                        if (static_cast<int>(heap.size()) < keep) {
+                            heap.push_back(key);
+                            std::push_heap(heap.begin(), heap.end());
+                            (*out)[t] = std::move(st);
+                        } else if (key < heap.front()) {
+                            std::pop_heap(heap.begin(), heap.end());
+                            (*out)[heap.back().second].reset();
+                            heap.back() = key;
+                            std::push_heap(heap.begin(), heap.end());
+                            (*out)[t] = std::move(st);
+                        }
                     }
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(error_mutex);
+                    if (!error) error = std::current_exception();
+                    next = T;
                 }
-            };
-            std::vector<std::thread> pool;
-            const int nt = std::min(threads_, T);
-            for (int j = 1; j < nt; ++j) pool.emplace_back(work);
-            work();
-            for (auto& th : pool) th.join();
-            if (error) std::rethrow_exception(error);
-        }
-        py::array_t<double> loss(T), lower(T);
-        py::list u;
+            }
+        };
+        std::vector<std::thread> pool;
+        const int nt = std::min(threads_, T);
+        for (int j = 1; j < nt; ++j) pool.emplace_back(work);
+        work();
+        for (auto& th : pool) th.join();
+        if (error) std::rethrow_exception(error);
+    }
+
+    void fill_common(const std::vector<Tree>& ts, const std::vector<std::vector<std::vector<double>>>& us, const std::vector<Result>& res,
+                     py::array_t<double>& loss, py::array_t<double>& lower, py::list& u) const {
+        const int T = ts.size();
         for (int t = 0; t < T; ++t) {
             loss.mutable_data()[t] = res[t].loss;
             lower.mutable_data()[t] = res[t].lower;
@@ -213,9 +924,11 @@ public:
                 for (int v = 0; v < k; ++v) a.mutable_data()[p * k + v] = src[p][v];
             u.append(a);
         }
-        if (!multiplicities) return py::make_tuple(loss, lower, u);
+    }
+
+    py::list multiplicities_of(const std::vector<Tree>& ts, const std::vector<Result>& res) const {
         py::list Ms;
-        for (int t = 0; t < T; ++t) {
+        for (size_t t = 0; t < ts.size(); ++t) {
             if (res[t].M.empty()) {
                 Ms.append(py::none());
                 continue;
@@ -226,27 +939,108 @@ public:
                 for (int v = 0; v < k; ++v) a.mutable_data()[i * k + v] = res[t].M[i][v];
             Ms.append(a);
         }
-        return py::make_tuple(loss, lower, u, Ms);
+        return Ms;
     }
-
-private:
-    int n_, P_, S_;
-    std::vector<int> seg_;
-    std::vector<std::vector<int>> V_, D_;                     // [p][i]
-    std::vector<std::vector<std::vector<int>>> groups_;       // [cluster][segment] -> SNVs
-    std::vector<std::vector<std::vector<Call>>> calls_;       // [p][s]
-    std::vector<std::vector<double>> chat_, weight_;          // [p][s]
-    double kappa_, eps_;
-    int threads_, cap_;
 
     struct Group {
         const std::vector<int>* idx;
-        int s;
-        std::vector<std::vector<int>> O;
+        int c, s;
+        bool event;                         // the edge of c changes s: two SNV birth positions
+        std::shared_ptr<const OptTable> T;  // options (O) and their positions and priors (E)
+        const std::vector<std::vector<int>>& O() const { return T->O; }
+        const std::vector<Entry>& E() const { return T->E; }
+        double lost = 0.0;                  // P(lost | before): the all-zeros vector, not an option
+        double wb = 0.0, wa = 1.0;          // SNV birth weights (before, after)
+        std::vector<int> chosen;            // option of every SNV of the group
+
+        // -log prior of every option: (omega_before P(o | before) + omega_after P(o | after)) / den
+        std::vector<double> neg_log_prior() const {
+            const auto& E = T->E;
+            std::vector<double> out(E.size());
+            const double den = wb * (1.0 - lost) + wa;
+            for (size_t o = 0; o < E.size(); ++o) out[o] = -std::log((wb * E[o].pb + wa * E[o].pa) / den);
+            return out;
+        }
     };
 
-    Result score_one(const Tree& tr, const std::vector<std::vector<double>>& u0, int rounds, int max_iterations) const {
+    // The option table of an SNV of a group on the edge into w with states st (of one segment): Options::of, from
+    // the cache when option_cache is on. The table depends only on the states, doubling flags and shape of the subtree
+    // of w, the state of w's parent, whether the edge into w changes the segment, and the number of clones (the key).
+    std::shared_ptr<const OptTable> table_of(const std::vector<State>& st, const std::vector<std::vector<int>>& ch,
+                                             const std::vector<int>& parent, const std::vector<int>& dbl, int w, bool event) const {
+        auto build = [&]() {
+            Options opt{st, ch, dbl, cap_};
+            auto table = opt.of(parent, w, event);
+            auto t = std::make_shared<OptTable>();
+            for (auto& [vec, e] : table) {
+                t->O.push_back(vec);
+                t->E.push_back(e);
+            }
+            return std::shared_ptr<const OptTable>(std::move(t));
+        };
+        if (!option_cache_) return build();
+        const int k = parent.size(), p = parent[w];
+        thread_local std::vector<int> key, stack;
+        key.clear();
+        key.insert(key.end(), {k, w, p, event ? 1 : 0, st[p].first, st[p].second});
+        stack.assign(1, w);
+        while (!stack.empty()) {  // preorder, children in the order of ch
+            const int y = stack.back();
+            stack.pop_back();
+            key.insert(key.end(), {y, parent[y], st[y].first, st[y].second, dbl[y] != 0 ? 1 : 0, static_cast<int>(ch[y].size())});
+            for (auto it = ch[y].rbegin(); it != ch[y].rend(); ++it) stack.push_back(*it);
+        }
+        {
+            std::lock_guard<std::mutex> lock(oc_mutex_);
+            auto it = oc_.find(key);
+            if (it != oc_.end()) {
+                ++oc_hits_;
+                return it->second;
+            }
+        }
+        auto t = build();
+        std::lock_guard<std::mutex> lock(oc_mutex_);
+        ++oc_misses_;
+        if (oc_.size() >= static_cast<size_t>(option_cache_size_)) oc_.clear();
+        oc_.emplace(key, t);
+        return t;
+    }
+
+    // Port of sapling.cn.grow.omega_objective: -sum_i log prior_i - alpha (log x + log(1 - x)).
+    static double omega_objective(const std::vector<double>& pb, const std::vector<double>& pa, double lost, double x, double alpha) {
+        const double ob = x, oa = 1.0 - x;
+        const double den = ob * (1.0 - lost) + oa;
+        double f = 0.0;
+        for (size_t i = 0; i < pb.size(); ++i) f -= std::log((ob * pb[i] + oa * pa[i]) / den);
+        return f - alpha * (std::log(ob) + std::log(oa));
+    }
+
+    // Port of sapling.cn.grow.omega_step (minorize-maximize on omega_before, kept only if F did not increase).
+    static double omega_step(const std::vector<double>& pb, const std::vector<double>& pa, double lost, double x, double alpha,
+                             int steps = 100, double tol = 1e-12) {
+        const double n = static_cast<double>(pb.size());
+        const double N = n + 2.0 * alpha;
+        double y = x;
+        for (int t = 0; t < steps; ++t) {
+            double rb = 0.0;
+            for (size_t i = 0; i < pb.size(); ++i) rb += y * pb[i] / (y * pb[i] + (1.0 - y) * pa[i]);
+            const double c = -n * lost / (1.0 - y * lost);
+            const double B = rb + alpha;
+            const double cn = c + N;
+            const double y_next = 2.0 * B / (cn + std::sqrt(cn * cn - 4.0 * c * B));
+            const double moved = std::abs(y_next - y);
+            y = y_next;
+            if (moved <= tol) break;
+        }
+        return omega_objective(pb, pa, lost, y, alpha) <= omega_objective(pb, pa, lost, x, alpha) ? y : x;
+    }
+
+    Result score_one(const Tree& tr, const std::vector<std::vector<double>>& u0, int rounds, int max_iterations,
+                     const TreeState* init = nullptr, TreeState* out = nullptr, const std::vector<double>* kappa_in = nullptr,
+                     bool want_M = true) const {
         const int k = tr.parent.size();
+        long long t_ = now_ns();
+        auto lap = [&](int j) { const long long t2 = now_ns(); tm_[j] += t2 - t_; t_ = t2; };
         // states, in an order where parents come first
         std::vector<std::vector<int>> ch(k);
         for (int v = 1; v < k; ++v) ch[tr.parent[v]].push_back(v);
@@ -259,9 +1053,17 @@ private:
             for (auto [s, x, y] : tr.cn[v]) event[v][s] = 1;
         for (size_t j = 1; j < order.size(); ++j) {
             const int v = order[j], p = tr.parent[v];
+            if (tr.dbl[v]) {  // a doubling: every segment from (a, b) to (2a, 2b); a change unless (0, 0)
+                for (int s = 0; s < S_; ++s) {
+                    st[s][v] = {2 * st[s][p].first, 2 * st[s][p].second};
+                    if (st[s][v] != st[s][p]) event[v][s] = 1;
+                }
+                continue;
+            }
             for (int s = 0; s < S_; ++s) st[s][v] = st[s][p];
             for (auto [s, x, y] : tr.cn[v]) st[s][v] = {x, y};
         }
+        lap(0);
         // multiplicity options of every (cluster, segment)
         std::vector<Group> groups;
         for (int w = 1; w < k; ++w)
@@ -269,11 +1071,24 @@ private:
                 for (int s = 0; s < S_; ++s) {
                     const auto& idx = groups_[c][s];
                     if (idx.empty()) continue;
-                    Options opt{st[s], ch, cap_};
-                    auto O = opt.of(tr.parent, w, event[w][s]);
-                    if (O.empty()) return Result{};  // infinite loss
-                    groups.push_back({&idx, s, std::move(O)});
+                    auto table = table_of(st[s], ch, tr.parent, tr.dbl, w, event[w][s] != 0);
+                    if (table->O.empty()) return Result{};  // infinite loss
+                    Group g{&idx, c, s, event[w][s] != 0, std::move(table)};
+                    if (g.event) {
+                        g.wb = g.wa = 0.5;  // uniform start
+                        const int p = tr.parent[w];
+                        for (int h = 0; h < 2; ++h)  // port of sapling.cn.tree.p_lost
+                            if (allele(st[s][p], h) >= 1)
+                                g.lost += hit(st[s][p], h) * transition(allele(st[s][p], h), allele(st[s][w], h), 1, 0, tr.dbl[w] != 0);
+                    }
+                    groups.push_back(std::move(g));
                 }
+        std::vector<int> by_key(groups.size());  // groups in the order of (cluster, segment)
+        for (size_t j = 0; j < groups.size(); ++j) by_key[j] = j;
+        std::sort(by_key.begin(), by_key.end(), [&](int a, int b) {
+            return std::make_pair(groups[a].c, groups[a].s) < std::make_pair(groups[b].c, groups[b].s);
+        });
+        lap(1);
         // squared error of calls of states that no clone has
         std::vector<double> missing(P_, 0.0);
         for (int s = 0; s < S_; ++s) {
@@ -283,54 +1098,763 @@ private:
                     if (!present.count({x, y})) missing[p] += weight_[p][s] * m * m;
         }
 
+        lap(2);
         Result r;
         r.u = u0;
+        TreeState held;  // the state of the last solve (warm_state)
         std::vector<std::vector<int>> M(n_, std::vector<int>(k, 0)), prev;
         std::vector<double> lp(P_), l1p(P_);
+        double prior_term = 0.0;
         for (int round = 0; round < rounds; ++round) {
-            for (const Group& g : groups) {
-                const int nO = g.O.size();
+            for (Group& g : groups) {
+                std::vector<double> nlp;
+                if (prior_) nlp = g.neg_log_prior();
+                g.chosen.assign(g.idx->size(), 0);
+                const auto& gO = g.O();
+                const int nO = gO.size();
+                // per (option, sample), the loss of one variant read (logp) and of one reference read (log1mp):
+                // log q and log(1 - q) of the clipped VAF (nu = 0, negated in the sum below), or the read-error
+                // loss's -log t and -log(1 - t) continued below nu (nu > 0)
                 std::vector<double> logp(nO * P_), log1mp(nO * P_);
                 for (int o = 0; o < nO; ++o)
                     for (int p = 0; p < P_; ++p) {
                         double y = 0.0;
-                        for (int v = 0; v < k; ++v) y += g.O[o][v] * r.u[p][v];
+                        for (int v = 0; v < k; ++v) y += gO[o][v] * r.u[p][v];
+                        if (nu_ > 0.0) {
+                            const double q = y / chat_[p][g.s], a = 1.0 - 2.0 * nu_;
+                            logp[o * P_ + p] = nlog_ext(nu_ + a * q, nu_);
+                            log1mp[o * P_ + p] = nlog_ext(nu_ + a * (1.0 - q), nu_);
+                            continue;
+                        }
                         const double q = std::min(std::max(y / chat_[p][g.s], 1e-12), 1.0 - 1e-12);
                         logp[o * P_ + p] = std::log(q);
                         log1mp[o * P_ + p] = std::log1p(-q);
                     }
-                for (int i : *g.idx) {
+                const double* gv = gv_[g.c][g.s].data();
+                const double* gr = gr_[g.c][g.s].data();
+                for (size_t q = 0; q < g.idx->size(); ++q) {
+                    const int i = (*g.idx)[q];
+                    const double* vq = gv + q * P_;
+                    const double* rq = gr + q * P_;
                     int best = 0;
                     double best_nll = INF;
                     for (int o = 0; o < nO; ++o) {
                         double nll = 0.0;
-                        for (int p = 0; p < P_; ++p) nll -= V_[p][i] * logp[o * P_ + p] + (D_[p][i] - V_[p][i]) * log1mp[o * P_ + p];
+                        const double* lp_o = logp.data() + o * P_;
+                        const double* l1_o = log1mp.data() + o * P_;
+                        if (nu_ > 0.0)
+                            for (int p = 0; p < P_; ++p) nll += vq[p] * lp_o[p] + rq[p] * l1_o[p];
+                        else
+                            for (int p = 0; p < P_; ++p) nll -= vq[p] * lp_o[p] + rq[p] * l1_o[p];
+                        if (prior_) nll = nll + nlp[o];
                         if (nll < best_nll) { best_nll = nll; best = o; }
                     }
-                    M[i] = g.O[best];
+                    M[i] = gO[best];
+                    g.chosen[q] = best;
                 }
             }
+            lap(3);
             if (round > 0 && M == prev) break;
+            if (prior_) prior_term = update_omega(groups, by_key);
+            lap(4);
+            // rows of fastppm-CN: one per SNV, or (merge_rows) one per (segment, multiplicities) in the order of
+            // first occurrence by SNV index, with the reads summed in SNV index order
+            std::vector<std::vector<int>> Mr;
+            std::vector<int> segr, row_of;
+            std::vector<double> cnt;
+            if (merge_rows_) {
+                std::unordered_map<std::vector<int>, int, VecHash> key;
+                key.reserve(n_);
+                row_of.resize(n_);
+                std::vector<int> kk(k + 1);
+                for (int i = 0; i < n_; ++i) {
+                    kk[0] = seg_[i];
+                    std::copy(M[i].begin(), M[i].end(), kk.begin() + 1);
+                    auto it = key.emplace(kk, static_cast<int>(Mr.size()));
+                    if (it.second) {
+                        Mr.push_back(M[i]);
+                        segr.push_back(seg_[i]);
+                        cnt.push_back(0.0);
+                    }
+                    row_of[i] = it.first->second;
+                    cnt[row_of[i]] += 1.0;
+                }
+            }
+            const int nr = merge_rows_ ? static_cast<int>(Mr.size()) : n_;
+            const bool keep_state = warm_state_ && (out != nullptr || round + 1 < rounds);
+            // keys of the SNV rows, to match the rows of an earlier state
+            std::vector<int> keys;
+            const int width = k + 1;
+            if (warm_state_) {
+                keys.resize(static_cast<size_t>(nr) * width);
+                for (int j = 0; j < nr; ++j) {
+                    keys[static_cast<size_t>(j) * width] = merge_rows_ ? segr[j] : j;
+                    const auto& m = merge_rows_ ? Mr[j] : M[j];
+                    std::copy(m.begin(), m.end(), keys.begin() + static_cast<size_t>(j) * width + 1);
+                }
+            }
+            const TreeState* from = round == 0 ? init : (warm_state_ ? &held : nullptr);
+            TreeState next;
+            if (keep_state) next.s.resize(P_);
             double L = 0.0, lb = 0.0;
             std::vector<std::vector<double>> u(P_);
+            std::vector<double> kap(P_);
+            lap(5);
+            // the instance of every sample: the tree, states and rows once, the reads and calls per sample
+            CopyNumberADMM::Instance in;
+            in.parent = tr.parent;
+            in.states = st;
+            if (merge_rows_) {
+                in.multiplicity = std::move(Mr);
+                in.segment = std::move(segr);
+                if (merge_clip_) in.row_snvs = cnt;
+            } else {
+                in.multiplicity = M;
+                in.segment = seg_;
+            }
+            if (nu_ > 0.0) in.error_rate = {nu_};  // tangent point tau = nu (Instance::error_threshold empty)
             for (int p = 0; p < P_; ++p) {
-                CopyNumberADMM::Instance in{tr.parent, st, M, seg_, V_[p], D_[p], calls_[p], chat_[p], weight_[p]};
+                if (merge_rows_) {
+                    in.variant.assign(nr, 0.0);
+                    in.total.assign(nr, 0.0);
+                    for (int i = 0; i < n_; ++i) {
+                        in.variant[row_of[i]] += V_[p][i];
+                        in.total[row_of[i]] += D_[p][i];
+                    }
+                } else {
+                    in.variant = V_[p];
+                    in.total = D_[p];
+                }
+                in.state_fractions = calls_[p];
+                in.mean_copy_number = chat_[p];
+                in.segment_weight = weight_[p];
                 CopyNumberADMM::Options opt;
-                opt.kappa = kappa_;
+                opt.kappa = kappa_in && std::isfinite((*kappa_in)[p]) && (*kappa_in)[p] > 0.0 ? (*kappa_in)[p] : kappa_;
                 opt.eps = eps_;
                 opt.max_iterations = max_iterations;
                 opt.initial_usages = r.u[p];
+                if (warm_state_ && from && static_cast<int>(from->s.size()) == P_ && from->s[p].width == width)
+                    opt.initial_state = match_state(from->s[p], keys, nr, width);
+                opt.return_state = keep_state;
+                lap(6);
                 auto res = CopyNumberADMM::solve(in, opt);
+                lap(7);
+                tm_[10] += static_cast<long long>(res.setup_ms * 1e6);
                 L += res.loss + missing[p];
                 lb += res.lower_bound + missing[p];
                 u[p] = std::move(res.usages);
+                kap[p] = res.kappa;
+                r.iterations += res.iterations;
+                r.solves += 1;
+                if (keep_state) {
+                    SampleState& ss = next.s[p];
+                    ss.width = width;
+                    ss.keys = keys;
+                    ss.snv_rows = nr;
+                    ss.w = std::move(res.state);
+                }
+                lap(8);
             }
-            r.loss = L;
-            r.lower = lb;
+            if (keep_state) held = std::move(next);
+            r.loss = L + prior_term;
+            r.lower = lb + prior_term;
             r.u = std::move(u);
+            r.kappa = std::move(kap);
             prev = M;
         }
-        r.M = std::move(prev);
+        lap(9);
+        if (want_M) r.M = std::move(prev);  // n x k per tree: only when asked (a batch of HG008 trees would not fit)
+        if (out && warm_state_) *out = std::move(held);
+        return r;
+    }
+
+    // The warm state of a solve whose SNV rows have these keys, from an earlier state: the frequencies, the
+    // multipliers and y-update starts of the SNV rows with the same key (NaN for the others), and the multipliers
+    // of the state rows (the same rows, for the same tree).
+    static CopyNumberADMM::WarmState match_state(const SampleState& a, const std::vector<int>& keys, int nr, int width) {
+        CopyNumberADMM::WarmState w;
+        w.frequencies = a.w.frequencies;
+        const int na = a.snv_rows;
+        const int state_rows = static_cast<int>(a.w.multipliers.size()) - na;
+        w.multipliers.assign(nr + std::max(state_rows, 0), std::numeric_limits<double>::quiet_NaN());
+        w.prox.assign(nr, std::numeric_limits<double>::quiet_NaN());
+        std::map<std::vector<int>, int> pos;
+        for (int j = 0; j < na; ++j)
+            pos.emplace(std::vector<int>(a.keys.begin() + static_cast<size_t>(j) * width, a.keys.begin() + static_cast<size_t>(j + 1) * width), j);
+        std::vector<int> kk(width);
+        for (int j = 0; j < nr; ++j) {
+            std::copy(keys.begin() + static_cast<size_t>(j) * width, keys.begin() + static_cast<size_t>(j + 1) * width, kk.begin());
+            auto it = pos.find(kk);
+            if (it == pos.end()) continue;
+            w.multipliers[j] = a.w.multipliers[it->second];
+            if (it->second < static_cast<int>(a.w.prox.size())) w.prox[j] = a.w.prox[it->second];
+        }
+        for (int r = 0; r < state_rows; ++r) w.multipliers[nr + r] = a.w.multipliers[na + r];
+        return w;
+    }
+
+    // Port of sapling.cn.grow._update_omega and _prior_term: an omega_step of the SNV birth weights
+    // of every group with a change on its edge, then -sum_i log prior(M_i) (SNVs in index order)
+    // - alpha sum log omega (groups in the order of (cluster, segment)).
+    double update_omega(std::vector<Group>& groups, const std::vector<int>& by_key) const {
+        std::vector<double> nlp(n_, 0.0);
+        for (Group& g : groups) {
+            if (g.event) {
+                std::vector<double> pb, pa;
+                for (int o : g.chosen) {
+                    pb.push_back(g.E()[o].pb);
+                    pa.push_back(g.E()[o].pa);
+                }
+                const double x = omega_step(pb, pa, g.lost, g.wb, alpha_);
+                g.wb = x;
+                g.wa = 1.0 - x;
+            }
+            const auto lp = g.neg_log_prior();
+            for (size_t q = 0; q < g.chosen.size(); ++q) nlp[(*g.idx)[q]] = lp[g.chosen[q]];
+        }
+        double tot = 0.0;
+        for (double x : nlp) tot += x;
+        for (int j : by_key)
+            if (groups[j].event) tot -= alpha_ * (std::log(groups[j].wb) + std::log(groups[j].wa));
+        return tot;
+    }
+
+    // ------------------------------------------------------------ segment step: helpers
+
+    void read_one(const TreeArg& tree, const py::array_t<double, py::array::c_style | py::array::forcecast>& u, Tree& tr,
+                  std::vector<std::vector<double>>& uu) const {
+        std::vector<Tree> ts;
+        std::vector<std::vector<std::vector<double>>> us;
+        read_trees({tree}, {u}, ts, us);
+        tr = std::move(ts[0]);
+        uu = std::move(us[0]);
+    }
+
+    template <class F>
+    void parallel_for(int N, F f) const {
+        py::gil_scoped_release release;
+        std::atomic<int> next{0};
+        std::exception_ptr error;
+        std::mutex error_mutex;
+        auto work = [&]() {
+            for (int j; (j = next++) < N;) {
+                try {
+                    f(j);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(error_mutex);
+                    if (!error) error = std::current_exception();
+                    next = N;
+                }
+            }
+        };
+        std::vector<std::thread> pool;
+        const int nt = std::min(threads_, N);
+        for (int j = 1; j < nt; ++j) pool.emplace_back(work);
+        work();
+        for (auto& th : pool) th.join();
+        if (error) std::rethrow_exception(error);
+    }
+
+    // the parts of a tree that every segment shares
+    struct SegTree {
+        int k;
+        std::vector<std::vector<int>> ch;
+        std::vector<int> order;    // parents first
+        std::vector<int> region;   // the doubling clone at or above v (v included), -1: none
+    };
+
+    SegTree seg_tree(const Tree& tr) const {
+        SegTree c;
+        c.k = tr.parent.size();
+        c.ch.assign(c.k, {});
+        for (int v = 1; v < c.k; ++v) c.ch[tr.parent[v]].push_back(v);
+        c.order = {0};
+        for (size_t j = 0; j < c.order.size(); ++j)
+            for (int x : c.ch[c.order[j]]) c.order.push_back(x);
+        if (static_cast<int>(c.order.size()) != c.k) throw std::invalid_argument("parent array is not a tree rooted at 0");
+        c.region.assign(c.k, -1);
+        for (size_t j = 1; j < c.order.size(); ++j) {
+            const int v = c.order[j];
+            c.region[v] = tr.dbl[v] ? v : c.region[tr.parent[v]];
+        }
+        return c;
+    }
+
+    // the states of every segment and whether each edge changes it
+    void all_states(const Tree& tr, const SegTree& c, std::vector<std::vector<State>>& st, std::vector<std::vector<char>>& change) const {
+        st.assign(S_, {});
+        change.assign(S_, {});
+        std::vector<std::vector<State>> ev(S_, std::vector<State>(c.k, {-1, -1}));
+        for (int v = 0; v < c.k; ++v)
+            for (auto [s, x, y] : tr.cn[v]) ev.at(s)[v] = {x, y};
+        for (int s = 0; s < S_; ++s) seg_states(tr, c, ev[s], st[s], change[s]);
+    }
+
+    // the copy-number events of segment s: ev[v], the state set by the edge into v, or (-1, -1)
+    std::vector<State> seg_config(const Tree& tr, int s) const {
+        std::vector<State> ev(tr.parent.size(), {-1, -1});
+        for (size_t v = 0; v < tr.parent.size(); ++v)
+            for (auto [s2, x, y] : tr.cn[v])
+                if (s2 == s) ev[v] = {x, y};
+        return ev;
+    }
+
+    // states on s of every clone, and whether the edge into each clone changes s (as in score_one)
+    void seg_states(const Tree& tr, const SegTree& c, const std::vector<State>& ev, std::vector<State>& st,
+                    std::vector<char>& change) const {
+        st.assign(c.k, {1, 1});
+        change.assign(c.k, 0);
+        for (size_t j = 1; j < c.order.size(); ++j) {
+            const int v = c.order[j], p = tr.parent[v];
+            if (tr.dbl[v]) {
+                st[v] = {2 * st[p].first, 2 * st[p].second};
+                change[v] = st[v] != st[p];
+            } else if (ev[v].first >= 0) {
+                st[v] = ev[v];
+                change[v] = 1;
+            } else {
+                st[v] = st[p];
+            }
+        }
+    }
+
+    // the validity rules on one segment (Tree.valid and Search._ok restricted to s); with recurrence_ the same state
+    // may be set by several events of s (anywhere), else each (s, B) at most once per region
+    bool seg_valid(const Tree& tr, const SegTree& c, const std::vector<State>& ev, const std::vector<State>& st) const {
+        std::set<std::pair<State, int>> seen;
+        for (int v = 1; v < c.k; ++v) {
+            if (ev[v].first < 0) continue;
+            if (tr.dbl[v]) return false;
+            const State& a = st[tr.parent[v]];
+            if ((a.first == 0 && ev[v].first > 0) || (a.second == 0 && ev[v].second > 0)) return false;
+            if (a == ev[v]) return false;
+            if (!recurrence_ && !seen.insert({ev[v], c.region[v]}).second) return false;
+        }
+        return true;
+    }
+
+    // L_s of the events ev of segment s at fixed u (see segment_losses); +inf if a group has no option
+    double seg_loss(const Tree& tr, const SegTree& c, int s, const std::vector<State>& ev, const std::vector<std::vector<double>>& u,
+                    int rounds, const std::vector<std::vector<int>>* Mg = nullptr,
+                    const std::map<std::pair<int, int>, double>* om = nullptr) const {
+        const int k = c.k;
+        std::vector<State> st;
+        std::vector<char> change;
+        seg_states(tr, c, ev, st, change);
+        double L = frac_loss(s, st, u);
+        // SNV groups (c, s)
+        for (int w = 1; w < k; ++w)
+            for (int cl : tr.clusters[w]) {
+                if (groups_[cl][s].empty()) continue;
+                L += group_loss(tr, c, st, change, w, cl, s, u, rounds, Mg, om);
+                if (!std::isfinite(L)) return INF;
+            }
+        return L;
+    }
+
+    // the state-fraction term of L_s at fixed u: (f_B - mu_B)^2 for the states of the tree, mu_B^2 for called states
+    // no clone has (st: the state on s of every clone)
+    double frac_loss(int s, const std::vector<State>& st, const std::vector<std::vector<double>>& u) const {
+        const int k = st.size();
+        double L = 0.0;
+        std::map<State, double> present;
+        for (const State& b : st) present[b] = 0.0;
+        for (int p = 0; p < P_; ++p) {
+            for (auto& [b, f] : present) f = 0.0;
+            for (int v = 0; v < k; ++v) present[st[v]] += u[p][v];
+            std::map<State, double> mu;
+            for (auto [x, y, m] : calls_[p][s]) mu[{x, y}] += m;
+            for (auto& [b, f] : present) {
+                auto it = mu.find(b);
+                const double d = f - (it == mu.end() ? 0.0 : it->second);
+                L += weight_[p][s] * d * d;
+            }
+            for (auto [x, y, m] : calls_[p][s])
+                if (!present.count({x, y})) L += weight_[p][s] * m * m;
+        }
+        return L;
+    }
+
+    // The loss of the SNVs of cluster cl on segment s, introduced on the edge into w, at fixed u: their row losses
+    // (fastppm-CN's loss: the binomial loss of the unclipped VAF, +inf outside [0, 1], or the read-error loss) and
+    // (prior "copy") -sum log prior(M_i) - alpha log omega of the group. The multiplicities and omega are those of
+    // a score's alternation at u (choose with omega, omega_step; from the uniform start, up to `rounds` times or
+    // until no choice changes), or given (Mg, om). st, change: the states of s and whether each edge changes s.
+    // +inf if the group has no option.
+    double group_loss(const Tree& tr, const SegTree& c, const std::vector<State>& st, const std::vector<char>& change, int w,
+                      int cl, int s, const std::vector<std::vector<double>>& u, int rounds,
+                      const std::vector<std::vector<int>>* Mg = nullptr,
+                      const std::map<std::pair<int, int>, double>* om = nullptr) const {
+        const int k = c.k;
+        const auto& idx = groups_[cl][s];
+        const auto tab = table_of(st, c.ch, tr.parent, tr.dbl, w, change[w] != 0);
+        if (tab->O.empty()) return INF;
+        const auto& O = tab->O;
+        const auto& E = tab->E;
+        const bool event = change[w] != 0;
+        double lost = 0.0, wb = 0.0, wa = 1.0;
+        if (event) {
+            wb = wa = 0.5;
+            const int p = tr.parent[w];
+            for (int h = 0; h < 2; ++h)
+                if (allele(st[p], h) >= 1)
+                    lost += hit(st[p], h) * transition(allele(st[p], h), allele(st[w], h), 1, 0, tr.dbl[w] != 0);
+        }
+        auto nlp_of = [&]() {
+            std::vector<double> out(E.size());
+            const double den = wb * (1.0 - lost) + wa;
+            for (size_t o = 0; o < E.size(); ++o) out[o] = -std::log((wb * E[o].pb + wa * E[o].pa) / den);
+            return out;
+        };
+        const int nO = O.size(), m = idx.size();
+        std::vector<double> q(static_cast<size_t>(nO) * P_), A(q.size()), B(q.size());
+        for (int o = 0; o < nO; ++o)
+            for (int p = 0; p < P_; ++p) {
+                double y = 0.0;
+                for (int v = 0; v < k; ++v) y += O[o][v] * u[p][v];
+                const double x = y / chat_[p][s];
+                q[o * P_ + p] = x;
+                if (nu_ > 0.0) {
+                    const double a = 1.0 - 2.0 * nu_;
+                    A[o * P_ + p] = nlog_ext(nu_ + a * x, nu_);
+                    B[o * P_ + p] = nlog_ext(nu_ + a * (1.0 - x), nu_);
+                } else {
+                    const double xc = std::min(std::max(x, 1e-12), 1.0 - 1e-12);
+                    A[o * P_ + p] = -std::log(xc);
+                    B[o * P_ + p] = -std::log1p(-xc);
+                }
+            }
+        // the row loss as the choice uses it (without the prior), SNVs x options
+        std::vector<double> nll(static_cast<size_t>(m) * nO);
+        for (int j = 0; j < m; ++j) {
+            const int i = idx[j];
+            for (int o = 0; o < nO; ++o) {
+                double x = 0.0;
+                for (int p = 0; p < P_; ++p) x += V_[p][i] * A[o * P_ + p] + (D_[p][i] - V_[p][i]) * B[o * P_ + p];
+                nll[static_cast<size_t>(j) * nO + o] = x;
+            }
+        }
+        std::vector<int> chosen(m, 0);
+        if (Mg) {
+            std::map<std::vector<int>, int> pos;
+            for (int o = 0; o < nO; ++o) pos[O[o]] = o;
+            for (int j = 0; j < m; ++j) {
+                auto it = pos.find((*Mg)[idx[j]]);
+                if (it == pos.end()) throw std::invalid_argument("M: multiplicities of SNV " + std::to_string(idx[j]) + " are not an option");
+                chosen[j] = it->second;
+            }
+            if (prior_ && event) {
+                auto it = om->find({cl, s});
+                if (it == om->end()) throw std::invalid_argument("omega: missing group (" + std::to_string(cl) + ", " + std::to_string(s) + ")");
+                wb = it->second;
+                wa = 1.0 - it->second;
+            }
+        } else {
+            std::vector<int> prev;
+            for (int round = 0; round < rounds; ++round) {
+                std::vector<double> nlp;
+                if (prior_) nlp = nlp_of();
+                for (int j = 0; j < m; ++j) {
+                    int best = 0;
+                    double bv = INF;
+                    for (int o = 0; o < nO; ++o) {
+                        double x = nll[static_cast<size_t>(j) * nO + o];
+                        if (prior_) x = x + nlp[o];
+                        if (x < bv) { bv = x; best = o; }
+                    }
+                    chosen[j] = best;
+                }
+                if (round > 0 && chosen == prev) break;
+                if (prior_ && event) {
+                    std::vector<double> pb, pa;
+                    for (int o : chosen) {
+                        pb.push_back(E[o].pb);
+                        pa.push_back(E[o].pa);
+                    }
+                    wb = omega_step(pb, pa, lost, wb, alpha_);
+                    wa = 1.0 - wb;
+                }
+                prev = chosen;
+            }
+        }
+        double L = 0.0;
+        std::vector<double> nlp;
+        if (prior_) nlp = nlp_of();
+        for (int j = 0; j < m; ++j) {
+            const int o = chosen[j], i = idx[j];
+            if (nu_ > 0.0) {
+                L += nll[static_cast<size_t>(j) * nO + o];
+            } else {
+                for (int p = 0; p < P_; ++p) {
+                    const double x = q[o * P_ + p], v = V_[p][i], d = D_[p][i];
+                    if (x < 0.0 || x > 1.0) return INF;
+                    L += (v == 0.0 ? 0.0 : -v * std::log(x)) + (d - v == 0.0 ? 0.0 : -(d - v) * std::log(1.0 - x));
+                }
+            }
+            if (prior_) L += nlp[o];
+        }
+        if (prior_ && event) L -= alpha_ * (std::log(wb) + std::log(wa));
+        return L;
+    }
+
+    // L_c: the loss of the SNVs of cluster cl at fixed u when cl lies on the edge into w (the sum of its groups (cl, s)),
+    // the states of every segment from the tree's events (st[s], change[s]); +inf if a group has no option
+    double cluster_loss(const Tree& tr, const SegTree& c, const std::vector<std::vector<State>>& st,
+                        const std::vector<std::vector<char>>& change, int cl, int w, const std::vector<std::vector<double>>& u,
+                        int rounds, const std::vector<std::vector<int>>* Mg = nullptr,
+                        const std::map<std::pair<int, int>, double>* om = nullptr) const {
+        double L = 0.0;
+        for (int s = 0; s < S_; ++s) {
+            if (groups_[cl][s].empty()) continue;
+            L += group_loss(tr, c, st[s], change[s], w, cl, s, u, rounds, Mg, om);
+            if (!std::isfinite(L)) return INF;
+        }
+        return L;
+    }
+
+    struct SegResult {
+        double base = INF, best = INF;
+        int moves = 0;
+        std::vector<State> ev;
+    };
+
+    // the segment step on one segment (see segment_pass)
+    SegResult seg_search(const Tree& tr, const SegTree& c, int s, const std::vector<std::vector<double>>& u,
+                         const std::vector<std::pair<int, int>>& adds, int rounds, int max_moves) const {
+        SegResult r;
+        r.ev = seg_config(tr, s);
+        std::vector<int> others(c.k);  // events of the clone that stay whatever happens on s
+        for (int v = 0; v < c.k; ++v)
+            others[v] = static_cast<int>(tr.clusters[v].size()) + static_cast<int>(tr.cn[v].size()) - (r.ev[v].first >= 0 ? 1 : 0);
+        r.base = r.best = seg_loss(tr, c, s, r.ev, u, rounds);
+        std::vector<State> st, best_ev;
+        std::vector<char> change;
+        for (; r.moves < max_moves; ++r.moves) {
+            double best = r.best;
+            const double tol = 1e-12 * std::max(1.0, std::abs(r.best));
+            bool found = false;
+            auto consider = [&](const std::vector<State>& cand) {
+                seg_states(tr, c, cand, st, change);
+                if (!seg_valid(tr, c, cand, st)) return;
+                const double L = seg_loss(tr, c, s, cand, u, rounds);
+                if (L < best - tol) {
+                    best = L;
+                    best_ev = cand;
+                    found = true;
+                }
+            };
+            std::vector<State> cand = r.ev;
+            for (int v = 1; v < c.k; ++v) {
+                if (r.ev[v].first < 0) continue;
+                const State b = r.ev[v];
+                if (others[v] > 0) {
+                    cand[v] = {-1, -1};
+                    consider(cand);                                   // drop
+                    for (int w = 1; w < c.k; ++w) {                   // move to another clone
+                        if (w == v || tr.dbl[w] || r.ev[w].first >= 0) continue;
+                        cand[w] = b;
+                        consider(cand);
+                        cand[w] = {-1, -1};
+                    }
+                }
+                for (auto [x, y] : adds) {                            // change its state
+                    if (State{x, y} == b) continue;
+                    cand[v] = {x, y};
+                    consider(cand);
+                }
+                cand[v] = b;
+            }
+            for (auto [x, y] : adds)                                  // add a state
+                for (int w = 1; w < c.k; ++w) {
+                    if (tr.dbl[w] || r.ev[w].first >= 0) continue;
+                    cand[w] = {x, y};
+                    consider(cand);
+                    cand[w] = {-1, -1};
+                }
+            if (!found) break;
+            r.ev = best_ev;
+            r.best = best;
+        }
+        return r;
+    }
+
+    // ------------------------------------------------------------ segment step under a budget of events
+
+    struct BudgetSeg {
+        double base = INF, neutral = INF;        // L_s of the tree, after the count-neutral moves
+        int moves = 0;                           // count-neutral moves applied
+        std::vector<State> ev;                   // the events of s after the count-neutral moves
+        std::vector<double> add_L, rm_L;         // L_s after each step of the add / removal sequence
+        std::vector<std::vector<State>> add_ev, rm_ev;
+        std::vector<int> add_kind, rm_kind;      // add: 0 new state, 1 parallel; removal: 0 drop, 1 merge
+        long screened = 0, evaluated = 0;        // parallel adds pre-screened by the state-fraction term / evaluated fully
+    };
+
+    // the states "on s": those set by the events of s (ev), or (wide) the states of the clones on s (st), which adds
+    // (1, 1) and states reached by a doubling
+    static std::set<State> on_segment(const std::vector<State>& ev, const std::vector<State>& st, bool wide) {
+        std::set<State> b;
+        if (wide) b.insert(st.begin(), st.end());
+        else
+            for (const State& x : ev)
+                if (x.first >= 0) b.insert(x);
+        return b;
+    }
+
+    // the states the moves of s may set: add_states[s] and the states on s (sorted)
+    static std::vector<State> move_states(const std::vector<std::pair<int, int>>& adds, const std::set<State>& on) {
+        std::set<State> b(on);
+        for (auto [x, y] : adds) b.insert({x, y});
+        return {b.begin(), b.end()};
+    }
+
+    // The segment step on one segment under a budget (see segment_budget_pass).
+    BudgetSeg seg_budget(const Tree& tr, const SegTree& c, int s, const std::vector<std::vector<double>>& u,
+                         const std::vector<std::pair<int, int>>& adds, int rounds, int max_moves, int m, bool allow_empty,
+                         int add_seq, int rm_seq, bool wide) const {
+        BudgetSeg r;
+        const int k = c.k;
+        r.ev = seg_config(tr, s);
+        std::vector<int> others(k);  // events of the clone that stay whatever happens on s
+        for (int v = 0; v < k; ++v)
+            others[v] = static_cast<int>(tr.clusters[v].size()) + static_cast<int>(tr.cn[v].size()) - (r.ev[v].first >= 0 ? 1 : 0);
+        auto removable = [&](int v) { return allow_empty || others[v] > 0; };
+        std::vector<int> depth(k, 0);
+        for (size_t j = 1; j < c.order.size(); ++j) depth[c.order[j]] = depth[tr.parent[c.order[j]]] + 1;
+        auto lca = [&](int a, int b) {
+            while (depth[a] > depth[b]) a = tr.parent[a];
+            while (depth[b] > depth[a]) b = tr.parent[b];
+            while (a != b) { a = tr.parent[a]; b = tr.parent[b]; }
+            return a;
+        };
+        std::vector<State> st;
+        std::vector<char> change;
+        auto valid = [&](const std::vector<State>& cand) {  // and every allele within the prior's range (30 copies)
+            seg_states(tr, c, cand, st, change);
+            for (const State& x : st)
+                if (x.first > 30 || x.second > 30) return false;
+            return seg_valid(tr, c, cand, st);
+        };
+        r.base = r.neutral = seg_loss(tr, c, s, r.ev, u, rounds);
+        // count-neutral moves (move one event to a clone without an event on s, change the state of one), best first
+        for (; r.moves < max_moves; ++r.moves) {
+            seg_states(tr, c, r.ev, st, change);
+            const std::vector<State> B = move_states(adds, on_segment(r.ev, st, wide));
+            double best = r.neutral;
+            const double tol = 1e-12 * std::max(1.0, std::abs(r.neutral));
+            std::vector<State> cand = r.ev, best_ev;
+            bool found = false;
+            auto consider = [&]() {
+                if (!valid(cand)) return;
+                const double L = seg_loss(tr, c, s, cand, u, rounds);
+                if (L < best - tol) { best = L; best_ev = cand; found = true; }
+            };
+            for (int v = 1; v < k; ++v) {
+                if (r.ev[v].first < 0) continue;
+                const State b = r.ev[v];
+                if (removable(v)) {
+                    cand[v] = {-1, -1};
+                    for (int w = 1; w < k; ++w) {
+                        if (w == v || tr.dbl[w] || r.ev[w].first >= 0) continue;
+                        cand[w] = b;
+                        consider();
+                        cand[w] = {-1, -1};
+                    }
+                }
+                for (const State& x : B) {
+                    if (x == b) continue;
+                    cand[v] = x;
+                    consider();
+                }
+                cand[v] = b;
+            }
+            if (!found) break;
+            r.ev = best_ev;
+            r.neutral = best;
+        }
+        // the add sequence: the best add (a state not on s, every clone; a state on s, the best m by the state-fraction
+        // term), applied, then the next
+        std::vector<State> cur = r.ev;
+        double Lc = r.neutral;
+        for (int step = 0; step < add_seq; ++step) {
+            seg_states(tr, c, cur, st, change);
+            const std::set<State> present = on_segment(cur, st, wide);
+            const std::vector<State> B = move_states(adds, present);
+            double best = INF;
+            int kind = -1;
+            std::vector<State> cand = cur, best_ev;
+            struct Par { double f; int w; State b; };
+            std::vector<Par> par;
+            for (const State& b : B)
+                for (int w = 1; w < k; ++w) {
+                    if (tr.dbl[w] || cur[w].first >= 0) continue;
+                    cand[w] = b;
+                    if (valid(cand)) {
+                        if (present.count(b)) {
+                            par.push_back({frac_loss(s, st, u), w, b});
+                        } else {
+                            const double L = seg_loss(tr, c, s, cand, u, rounds);
+                            if (L < best) { best = L; best_ev = cand; kind = 0; }
+                        }
+                    }
+                    cand[w] = {-1, -1};
+                }
+            r.screened += par.size();
+            std::stable_sort(par.begin(), par.end(), [](const Par& a, const Par& b) { return a.f < b.f; });
+            for (int j = 0; j < std::min<int>(m, par.size()); ++j) {
+                cand[par[j].w] = par[j].b;
+                const double L = seg_loss(tr, c, s, cand, u, rounds);
+                ++r.evaluated;
+                if (L < best) { best = L; best_ev = cand; kind = 1; }
+                cand[par[j].w] = {-1, -1};
+            }
+            if (kind < 0 || !std::isfinite(best)) break;
+            cur = best_ev;
+            Lc = best;
+            r.add_L.push_back(best);
+            r.add_ev.push_back(best_ev);
+            r.add_kind.push_back(kind);
+        }
+        // the removal sequence: the least increase of L_s over dropping one event and merging two events of one state
+        // into one at their lowest common ancestor, applied, then the next
+        cur = r.ev;
+        Lc = r.neutral;
+        for (int step = 0; step < rm_seq; ++step) {
+            double best = INF;
+            int kind = -1;
+            std::vector<State> cand = cur, best_ev;
+            auto consider = [&](int kd) {
+                if (!valid(cand)) return;
+                const double L = seg_loss(tr, c, s, cand, u, rounds);
+                if (L < best) { best = L; best_ev = cand; kind = kd; }
+            };
+            for (int v = 1; v < k; ++v) {
+                if (cur[v].first < 0 || !removable(v)) continue;
+                cand[v] = {-1, -1};
+                consider(0);
+                cand[v] = cur[v];
+            }
+            for (int v1 = 1; v1 < k; ++v1) {
+                if (cur[v1].first < 0 || !removable(v1)) continue;
+                for (int v2 = v1 + 1; v2 < k; ++v2) {
+                    if (cur[v2] != cur[v1] || !removable(v2)) continue;
+                    const int w = lca(v1, v2);
+                    if (w == 0 || w == v1 || w == v2 || tr.dbl[w] || cur[w].first >= 0) continue;
+                    cand[v1] = cand[v2] = {-1, -1};
+                    cand[w] = cur[v1];
+                    consider(1);
+                    cand[v1] = cand[v2] = cur[v1];
+                    cand[w] = {-1, -1};
+                }
+            }
+            if (kind < 0 || !std::isfinite(best)) break;
+            cur = best_ev;
+            Lc = best;
+            r.rm_L.push_back(best);
+            r.rm_ev.push_back(best_ev);
+            r.rm_kind.push_back(kind);
+        }
+        (void)Lc;
         return r;
     }
 };
@@ -339,17 +1863,80 @@ private:
 
 PYBIND11_MODULE(_core, m) {
     m.doc() = "Sapling-CN scoring core: the loss of many clone trees at once";
+    py::class_<TreeState, std::shared_ptr<TreeState>>(m, "State", "ADMM state of the last solves of a tree (opaque)");
     py::class_<Scorer>(m, "Scorer")
         .def(py::init<py::array_t<int, py::array::c_style | py::array::forcecast>, py::array_t<int, py::array::c_style | py::array::forcecast>,
                       py::array_t<int, py::array::c_style | py::array::forcecast>, py::array_t<int, py::array::c_style | py::array::forcecast>,
                       std::vector<std::vector<std::vector<Call>>>, std::vector<std::vector<double>>, std::vector<std::vector<double>>,
-                      double, double, int, int>(),
+                      double, double, int, int, const std::string&, double, bool, bool, bool, double>(),
              py::arg("segment"), py::arg("variant"), py::arg("total"), py::arg("cluster"), py::arg("calls"),
              py::arg("mean_copy_number"), py::arg("segment_weight"), py::arg("kappa") = -1.0, py::arg("eps") = 1.0,
-             py::arg("threads") = 8, py::arg("cap") = 256)
+             py::arg("threads") = 8, py::arg("cap") = 256, py::arg("prior") = "copy", py::arg("alpha") = 1.0,
+             py::arg("merge_rows") = false, py::arg("warm_state") = false, py::arg("merge_clip") = true,
+             py::arg("error_rate") = 0.0,
+             "merge_rows: one fastppm-CN row per (segment, chosen multiplicities), reads summed. warm_state: every solve\n"
+             "after a tree's first starts from the ADMM state of its previous solve (and score_ex keeps states).\n"
+             "merge_clip: with merge_rows, the warm start clips each row's VAF at the resolution of one SNV's reads.\n"
+             "error_rate: nu in [0, 1/2), the read-error rate of every SNV row (0: the binomial loss); the multiplicity\n"
+             "choice and the solves use the same row loss.")
+        .def("set_option_cache", &Scorer::set_option_cache, "option tables cached by key (on by default; size: entries at which it is cleared)",
+             py::arg("on"), py::arg("size") = 200000)
+        .def("option_cache_stats", &Scorer::option_cache_stats)
+        .def("timers", &Scorer::timers, "profile timers of score_one (seconds summed over threads; reset with reset=True)",
+             py::arg("reset") = false)
         .def("score", &Scorer::score, py::arg("trees"), py::arg("u0"), py::arg("rounds") = 3, py::arg("max_iterations") = 100000, py::arg("multiplicities") = false,
              "Returns (loss, lower bound, usages) of every tree: two arrays and a list of (samples x clones) arrays.\n"
              "With max_iterations, a solve may stop before its gap reaches eps; its loss is still that of feasible usages.\n"
              "With multiplicities, also a list of (SNVs x clones) arrays: the multiplicities the final usages were fitted to\n"
-             "(None for a tree with infinite loss).");
+             "(None for a tree with infinite loss).")
+        .def("score_ex", &Scorer::score_ex, py::arg("trees"), py::arg("u0"), py::arg("rounds") = 3, py::arg("max_iterations") = 100000,
+             py::arg("states") = py::none(), py::arg("kappa") = py::none(), py::arg("keep_states") = 0, py::arg("multiplicities") = false,
+             "score with ADMM states and kappa: returns dict(loss, lower, u, kappa (trees x samples, of the last solves),\n"
+             "iterations and solves (per tree: ADMM iterations and solves of fastppm-CN),\n"
+             "states (per tree: a State, kept for the keep_states trees of lowest loss with warm_state, else None)[, M]).\n"
+             "states: per tree None or a State of an earlier score_ex of the same tree, the start of its first solves.\n"
+             "kappa: per tree None or one value per sample (NaN or <= 0: predicted), instead of the prediction.")
+        .def("segment_losses", &Scorer::segment_losses, py::arg("tree"), py::arg("u"), py::arg("rounds") = 3,
+             py::arg("M") = py::none(), py::arg("omega") = py::none(),
+             "The segment loss L_s of every segment at fixed usages u (samples x clones); their sum is the tree's loss at u.\n"
+             "Without M, the multiplicities and SNV birth weights are fitted at u (up to `rounds` choices); with M\n"
+             "(SNVs x clones) and omega ({(c, s): omega_before}), L_s is evaluated at them.")
+        .def("cluster_losses", &Scorer::cluster_losses, py::arg("tree"), py::arg("u"), py::arg("rounds") = 3,
+             py::arg("M") = py::none(), py::arg("omega") = py::none(),
+             "The cluster loss L_c (rows and prior of the SNVs of c) of every cluster at fixed u (0 off the tree); M, omega\n"
+             "as in segment_losses.")
+        .def("cluster_pass", &Scorer::cluster_pass, py::arg("tree"), py::arg("u"), py::arg("rounds") = 3,
+             "One pass of the cluster step at fixed u: per cluster on the tree (in parallel), its best other clone by L_c.\n"
+             "Returns [(c, clone, L_c, best L_c, best clone or -1), ...].")
+        .def("prescreen_extensions", &Scorer::prescreen_extensions, py::arg("tree"), py::arg("u"), py::arg("items"),
+             py::arg("shares"), py::arg("expand_share"), py::arg("rounds") = 3,
+             "L_s of the growth extensions whose new clone carries a lone copy-number event (items: (s, x, y, from clone\n"
+             "or -1, required region clone, -1 or -2 for any)), at the usages of expand and/or the shares of the new clone\n"
+             "in its parent's usage. Returns [(item, kind 0 leaf / 1 split, p, v, least L_s, its share (-1: expand)), ...].")
+        .def("prescreen_cluster_extensions", &Scorer::prescreen_cluster_extensions, py::arg("tree"), py::arg("u"),
+             py::arg("clusters"), py::arg("shares"), py::arg("expand_share"), py::arg("rounds") = 3,
+             "L_c of the growth extensions whose new clone carries cluster c (moved from its clone), at the usages of\n"
+             "expand and/or the shares of the new clone in its parent's usage. Returns [(c, kind 0 leaf / 1 split, p, v,\n"
+             "least L_c, its share (-1: expand)), ...].")
+        .def("segment_loss_batch", &Scorer::segment_loss_batch, py::arg("trees"), py::arg("u"), py::arg("segs"),
+             py::arg("rounds") = 3,
+             "L_s of every (tree, u, s) at fixed u (multiplicities and omega fitted at u), in parallel over the items.")
+        .def("segment_pass", &Scorer::segment_pass, py::arg("tree"), py::arg("u"), py::arg("add_states"), py::arg("rounds") = 3,
+             py::arg("max_moves") = 1000,
+             "One pass of the segment step at fixed u: per segment (in parallel), the best move of its copy-number events\n"
+             "(move, drop, change of state, add one of add_states[s]) while it lowers L_s, at most max_moves times.\n"
+             "Returns [(s, L_s before, L_s after, moves, [(clone, x, y), ...]), ...] for every segment.")
+        .def("set_recurrence", &Scorer::set_recurrence, py::arg("on"),
+             "on: a copy-number state may be set by several events of one segment (validity of the segment moves)")
+        .def("recurrence", &Scorer::recurrence)
+        .def("segment_budget_pass", &Scorer::segment_budget_pass, py::arg("tree"), py::arg("u"), py::arg("add_states"),
+             py::arg("rounds") = 3, py::arg("max_moves") = 1000, py::arg("m") = 3, py::arg("allow_empty") = false,
+             py::arg("add_seq") = 3, py::arg("rm_seq") = 3, py::arg("wide_states") = false,
+             "One pass of the segment step under a budget at fixed u (per segment, in parallel): count-neutral moves to\n"
+             "convergence, then a greedy add sequence and a greedy removal sequence (drops, merges) from there.\n"
+             "Returns [(s, L_s, L_s neutral, moves, events, [(L_s, kind, events)] adds, [(L_s, kind, events)] removals,\n"
+             "parallel adds screened, parallel adds computed), ...]. The states on s: those set by its events, or\n"
+             "(wide_states) every clone's state on s ((1, 1) and doubled states included).")
+        .def("frac_losses", &Scorer::frac_losses, py::arg("tree"), py::arg("u"),
+             "The state-fraction term of L_s of every segment at fixed u.");
 }
