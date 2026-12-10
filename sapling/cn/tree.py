@@ -10,7 +10,11 @@ unexplained in the loss.
 A doubling on the edge into w (dbl[w], an id) sets every segment from (a, b) at the parent
 to (2a, 2b) at w (decifer2 docs/methods/whole-genome-doubling.md). At most one doubling lies
 on any path from the root, and a doubling edge carries no copy-number event (SNV clusters
-are allowed). The region of a node is the doubling at or above it (None: above every
+are allowed), unless Tree.dev (Search(doubling_events="on")): then a copy-number event on a doubling edge acts after
+the doubling (the state of s at w is the event's state, else (2a, 2b)), must change the doubled state, and an SNV on
+such an edge with an event on its segment has three SNV birth positions (before the doubling, between it and the
+event, after the event; snv_option_table). Placing a doubling on a clone (dev) absorbs the clone's events that equal
+the doubled state. The region of a node is the doubling at or above it (None: above every
 doubling). Each copy-number event (s, B) is placed at most once per region (no homoplasy
 within a region), so the event key carries its region: ("s", s, B) above every doubling,
 ("s", s, B, d) below doubling d. A doubling is the event ("d", d). States reached by a
@@ -18,7 +22,10 @@ doubling are not acquisitions.
 
 With recurrence (Tree.valid(recurrence=True), Search(recurrence="on")) a copy-number event (s, B) may lie on several
 edges (different branches, or again on one path after s left B); every copy-number event must then change the state
-of its clone. node_of and remove, which need one edge per event, raise ValueError on such a tree.
+of its clone. A copy-number event is then named by (key, clone): its key as in events_at (("s", s, B) or
+("s", s, B, d)) and the clone v whose edge carries it (instances() lists them). node_of() raises ValueError on such a
+tree (a key has no single node); node_of(cn=False) maps the clusters and doublings only, which stay unique, and
+remove(e, u, at=v) removes the copy-number event e from clone v.
 """
 from itertools import product
 from math import comb
@@ -29,13 +36,14 @@ from .data import NORMAL
 
 
 class Tree:
-    __slots__ = ("parent", "clusters", "cn", "dbl", "_states", "_region")
+    __slots__ = ("parent", "clusters", "cn", "dbl", "_states", "_region", "dev")
 
-    def __init__(self, parent, clusters, cn, dbl=None):
+    def __init__(self, parent, clusters, cn, dbl=None, dev=False):
         self.parent = list(parent)
         self.clusters = [set(x) for x in clusters]
         self.cn = [dict(x) for x in cn]
         self.dbl = [None] * len(self.parent) if dbl is None else list(dbl)  # doubling id on the edge into v, or None
+        self.dev = bool(dev)  # copy-number events allowed on a doubling edge (Search(doubling_events="on"))
         self._states = None
         self._region = None
 
@@ -49,7 +57,7 @@ class Tree:
         return len(self.parent)
 
     def copy(self):
-        return Tree(self.parent, self.clusters, self.cn, self.dbl)
+        return Tree(self.parent, self.clusters, self.cn, self.dbl, self.dev)
 
     @property
     def has_doubling(self):
@@ -103,10 +111,10 @@ class Tree:
             st = [[NORMAL] * self.k for _ in range(num_segments)]
             for v in self.preorder()[1:]:
                 p = self.parent[v]
-                if self.dbl[v] is not None:
+                if self.dbl[v] is not None:  # a copy-number event on a doubling edge acts after the doubling
                     for s in range(num_segments):
                         a, b = st[s][p]
-                        st[s][v] = (2 * a, 2 * b)
+                        st[s][v] = self.cn[v].get(s, (2 * a, 2 * b)) if self.cn[v] else (2 * a, 2 * b)
                     continue
                 for s in range(num_segments):
                     st[s][v] = self.cn[v].get(s, st[s][p])
@@ -125,12 +133,11 @@ class Tree:
         doublings), and the doubling rules stay."""
         st = self.states(num_segments)
         for v in range(1, self.k):
-            p = self.parent[v]
             for s in self.cn[v]:
-                (a0, b0), (a1, b1) = st[s][p], st[s][v]
+                (a0, b0), (a1, b1) = self.base_state(v, s, num_segments), st[s][v]
                 if (a0 == 0 and a1 > 0) or (b0 == 0 and b1 > 0):
                     return False
-                if recurrence and st[s][p] == st[s][v]:
+                if recurrence and (a0, b0) == st[s][v]:
                     return False
         if not self.has_doubling:
             return True
@@ -138,15 +145,21 @@ class Tree:
         for v in range(1, self.k):
             d = self.dbl[v]
             if d is not None:
-                if self.cn[v] or reg[self.parent[v]] is not None or d in ids:
+                if (self.cn[v] and not self.dev) or reg[self.parent[v]] is not None or d in ids:
                     return False
                 ids.add(d)
             for s, b in self.cn[v].items():
                 key = (s, b, reg[v])
-                if (key in seen and not recurrence) or st[s][self.parent[v]] == b:
+                if (key in seen and not recurrence) or self.base_state(v, s, num_segments) == b:
                     return False
                 seen.add(key)
         return True
+
+    def base_state(self, v, s, num_segments):
+        """The state on s that a copy-number event on the edge into v acts on: the parent's state, or (a doubling edge,
+        doubling_events on) the doubled parent state (2a, 2b)."""
+        a, b = self.states(num_segments)[s][self.parent[v]]
+        return (2 * a, 2 * b) if self.dbl[v] is not None else (a, b)
 
     def num_events(self):
         """The events of the budget: every (edge, segment) copy-number event and every doubling count 1."""
@@ -183,12 +196,26 @@ class Tree:
             out.add(("d", self.dbl[v]))
         return out
 
-    def node_of(self):
-        """event -> node, for the events in the tree, as ('c', c) and ('s', s, state). Raises ValueError for a tree
-        with a recurrent event (on several edges; see valid(recurrence=True)): the event has no single node."""
+    def instances(self):
+        """{key: [clones]}: for every copy-number event key of events_at (("s", s, B) or ("s", s, B, d)), the clones
+        whose edges carry it, in index order. Without recurrence each list has one clone; with recurrence a copy-number
+        event is the pair (key, clone)."""
         out = {}
         for v in range(1, self.k):
             for e in self.events_at(v):
+                if e[0] == "s":
+                    out.setdefault(e, []).append(v)
+        return out
+
+    def node_of(self, cn=True):
+        """event -> node, for the events in the tree, as ('c', c) and ('s', s, state). Raises ValueError for a tree
+        with a recurrent event (on several edges; see valid(recurrence=True)): the event has no single node.
+        cn False: the clusters and doublings only (unique in every tree; never raises)."""
+        out = {}
+        for v in range(1, self.k):
+            for e in self.events_at(v):
+                if not cn and e[0] == "s":
+                    continue
                 if e in out:
                     raise ValueError(f"event {e} lies on edges {out[e]} and {v} (recurrence): node_of is not defined")
                 out[e] = v
@@ -218,8 +245,8 @@ class Tree:
         if event[0] == "c":
             return True
         if event[0] == "d":
-            return self.dbl[v] is None and not self.cn[v]
-        return event[1] not in self.cn[v] and self.dbl[v] is None
+            return self.dbl[v] is None and (self.dev or not self.cn[v])
+        return event[1] not in self.cn[v] and (self.dev or self.dbl[v] is None)
 
     def place(self, event, v):
         """Copy of the tree with `event` added on the edge into v (None if v has no slot for it). A
@@ -231,16 +258,34 @@ class Tree:
             t.clusters[v].add(event[1])
         elif event[0] == "d":
             t.dbl[v] = event[1]
+            if t.dev:  # an event of v that equals the doubled state is now the doubling's (absorbed)
+                for s in [s for s, x in t.cn[v].items() if tuple(x) == tuple(2 * y for y in self.state_of(self.parent[v], s))]:
+                    del t.cn[v][s]
         else:
             t.cn[v][event[1]] = event[2]
         return t
 
-    def expand(self, event, u, num_segments, new_clone=True, existing=True, tags=False, region_only=False):
+    def state_of(self, x, s):
+        """The state of clone x on segment s (as states(), for one clone and segment)."""
+        path = []
+        while x > 0:
+            path.append(x)
+            x = self.parent[x]
+        st = NORMAL
+        for y in reversed(path):
+            if self.dbl[y] is not None:
+                st = (2 * st[0], 2 * st[1])
+            st = self.cn[y].get(s, st)
+        return tuple(st)
+
+    def expand(self, event, u, num_segments, new_clone=True, existing=True, tags=False, region_only=False,
+               recurrence=False):
         """Trees with `event` added: on a new clone (a leaf, or splitting an edge) and/or on an
         existing edge. Returns (tree, initial usages) pairs; a new clone gets index k. The
         usages u have the clones on the last axis (one row per sample, or a single vector).
         With tags, (tree, usages, tag) with tag ("leaf", p), ("split", p, v) or ("on", v).
-        region_only: only targets inside the region named by the event's tag (in_region)."""
+        region_only: only targets inside the region named by the event's tag (in_region).
+        recurrence: the trees are kept if valid(recurrence=True)."""
         tg = []
         if new_clone:
             ch = self.children()
@@ -252,7 +297,7 @@ class Tree:
         if region_only:
             tg = [x for x in tg if in_region(self, x, event)]
         out = [self.expand_at(event, u, x) + (x,) for x in tg]
-        out = [x for x in out if x[0] is not None and x[0].valid(num_segments)]
+        out = [x for x in out if x[0] is not None and x[0].valid(num_segments, recurrence=recurrence)]
         return out if tags else [x[:2] for x in out]
 
     def expand_at(self, event, u, tag):
@@ -261,25 +306,39 @@ class Tree:
         splits the edge into v starts with usage 0."""
         if tag[0] == "leaf":
             p = tag[1]
-            t = Tree(self.parent + [p], self.clusters + [set()], self.cn + [{}], self.dbl + [None]).place(event, self.k)
+            t = Tree(self.parent + [p], self.clusters + [set()], self.cn + [{}], self.dbl + [None], self.dev).place(event, self.k)
             uu = np.append(u, u[..., p:p + 1] / 2, axis=-1)
             uu[..., p] /= 2
             return t, uu
         if tag[0] == "split":
             p, v = tag[1], tag[2]
-            t = Tree(self.parent + [p], self.clusters + [set()], self.cn + [{}], self.dbl + [None])
+            t = Tree(self.parent + [p], self.clusters + [set()], self.cn + [{}], self.dbl + [None], self.dev)
             t.parent[v] = self.k
             return t.place(event, self.k), np.append(u, np.zeros_like(u[..., :1]), axis=-1)
         return self.place(event, tag[1]), np.array(u)
 
-    def remove(self, event, u):
+    def remove(self, event, u, at=None):
         """(tree without `event`, usages, index of the contracted node or None). A node left
-        without events is contracted into its parent, which takes its usage."""
-        node = self.node_of()
+        without events is contracted into its parent, which takes its usage. at: the clone whose
+        copy-number event `event` is removed (needed when the event is recurrent; it must carry it);
+        a cluster or doubling is found without it."""
         u = np.array(u)
-        if event not in node:
-            return self.copy(), u, None
-        v = node[event]
+        if at is not None:
+            if event[0] != "s" or event not in self.events_at(at):
+                raise ValueError(f"clone {at} does not carry the copy-number event {event}")
+            v = at
+        elif event[0] == "s":
+            vs = self.instances().get(event, [])
+            if not vs:
+                return self.copy(), u, None
+            if len(vs) > 1:
+                raise ValueError(f"event {event} lies on edges {vs} (recurrence): name the clone (at)")
+            v = vs[0]
+        else:
+            node = self.node_of(cn=False)
+            if event not in node:
+                return self.copy(), u, None
+            v = node[event]
         t = self.copy()
         if event[0] == "c":
             t.clusters[v].discard(event[1])
@@ -294,7 +353,8 @@ class Tree:
         keep = [w for w in range(t.k) if w != v]
         new = {w: j for j, w in enumerate(keep)}
         par = [-1 if t.parent[w] < 0 else new[p if t.parent[w] == v else t.parent[w]] for w in keep]
-        return Tree(par, [t.clusters[w] for w in keep], [t.cn[w] for w in keep], [t.dbl[w] for w in keep]), u[..., keep], v
+        return (Tree(par, [t.clusters[w] for w in keep], [t.cn[w] for w in keep], [t.dbl[w] for w in keep], t.dev),
+                u[..., keep], v)
 
     # ------------------------------------------------------- SNV copy counts
 
@@ -316,6 +376,21 @@ def _counts(xp, xc, c, dbl=False):
     if xc > xp:
         return list(range(c, c + xc - xp + 1))
     return list(range(max(0, xc - (xp - c)), min(c, xc) + 1))
+
+
+def _edge_counts(xp, xc, c, dbl, dev):
+    """_counts across the edge into a clone; on a doubling edge with an event on the segment (dev) the doubling
+    (xp -> 2 xp, c -> 2 c) and then the event (2 xp -> xc)."""
+    if dev:
+        return _counts(2 * xp, xc, 2 * c)
+    return _counts(xp, xc, c, dbl)
+
+
+def _edge_transition(xp, xc, k, k2, dbl, dev):
+    """transition across the edge into a clone (see _edge_counts)."""
+    if dev:
+        return transition(2 * xp, xc, 2 * k, k2)
+    return transition(xp, xc, k, k2, dbl)
 
 
 def _comb(n, k):
@@ -383,13 +458,14 @@ def snv_option_table(st, ch, parent, w, event_at_w, cap=256, doubled=None):
     k = len(parent)
     dbl = doubled if doubled is not None else [False] * k
     trunc = [False]
+    dev = [y > 0 and is_dev(st, parent, y, dbl) for y in range(k)]  # doubling edges with an event on the segment
 
     def below(h, x, c):
         """Assignments [(node, count), ...] for the strict subtree of x, given count c at x."""
         per_child = []
         for y in ch[x]:
             opts = []
-            for cy in _counts(st[x][h], st[y][h], c, dbl[y]):
+            for cy in _edge_counts(st[x][h], st[y][h], c, dbl[y], dev[y]):
                 rests = below(h, y, cy)
                 for j, rest in enumerate(rests):
                     opts.append([(y, cy)] + rest)
@@ -408,6 +484,8 @@ def snv_option_table(st, ch, parent, w, event_at_w, cap=256, doubled=None):
 
     table = {}
     p = parent[w]
+    if is_dev(st, parent, w, dbl):
+        return _dev_table(st, parent, w, below, dbl, dev), trunc[0]
     for h in (0, 1):
         after = {1} if st[w][h] >= 1 else set()
         before = set()
@@ -420,7 +498,7 @@ def snv_option_table(st, ch, parent, w, event_at_w, cap=256, doubled=None):
                 pt = 1.0
                 for y, cy in rest:
                     vec[y] = cy
-                    pt *= transition(st[parent[y]][h], st[y][h], vec[parent[y]], cy, dbl[y])
+                    pt *= _edge_transition(st[parent[y]][h], st[y][h], vec[parent[y]], cy, dbl[y], dev[y])
                 e = table.setdefault(tuple(vec), [False, False, 0.0, 0.0])
                 if cw in before:
                     e[0] = True
@@ -429,6 +507,61 @@ def snv_option_table(st, ch, parent, w, event_at_w, cap=256, doubled=None):
                     e[1] = True
                     e[3] += _hit(st[w], h) * pt
     return table, trunc[0]
+
+
+def is_dev(st, parent, w, doubled):
+    """Whether the edge into w is a doubling that also carries a copy-number event on this segment (doubling_events
+    on): the state of w differs from the doubled parent state (an event equal to it is not valid)."""
+    if doubled is None or not doubled[w]:
+        return False
+    a, b = st[parent[w]]
+    return tuple(st[w]) != (2 * a, 2 * b)
+
+
+def _dev_table(st, parent, w, below, dbl, dev):
+    """snv_option_table on a doubling edge with a copy-number event on the segment: three SNV birth positions,
+    before the doubling (born in the parent's state, m = 2 just after the doubling, then the event acts), between the
+    doubling and the event (born in the doubled state D = (2a, 2b), then the event acts) and after the event
+    (m(w, i) = 1). Entries [before, mid, after, P(vector | before), P(vector | mid), P(vector | after)]."""
+    p = parent[w]
+    D = (2 * st[p][0], 2 * st[p][1])
+    table = {}
+    for h in (0, 1):
+        after = {1} if st[w][h] >= 1 else set()
+        before = {c for c in _counts(D[h], st[w][h], 2) if c >= 1} if st[p][h] >= 1 else set()
+        mid = {c for c in _counts(D[h], st[w][h], 1) if c >= 1} if D[h] >= 1 else set()
+        for cw in sorted(after | mid | before):
+            for rest in below(h, w, cw):
+                vec = [0] * len(parent)
+                vec[w] = cw
+                pt = 1.0
+                for y, cy in rest:
+                    vec[y] = cy
+                    pt *= _edge_transition(st[parent[y]][h], st[y][h], vec[parent[y]], cy, dbl[y], dev[y])
+                e = table.setdefault(tuple(vec), [False, False, False, 0.0, 0.0, 0.0])
+                if cw in before:
+                    e[0] = True
+                    e[3] += _hit(st[p], h) * transition(D[h], st[w][h], 2, cw) * pt
+                if cw in mid:
+                    e[1] = True
+                    e[4] += _hit(D, h) * transition(D[h], st[w][h], 1, cw) * pt
+                if cw in after:
+                    e[2] = True
+                    e[5] += _hit(st[w], h) * pt
+    return table
+
+
+def p_lost_dev(st, parent, w):
+    """(P(lost | before), P(lost | mid)) of an SNV on a doubling edge with a copy-number event on the segment (see
+    _dev_table); P(lost | after) = 0."""
+    p = parent[w]
+    D = (2 * st[p][0], 2 * st[p][1])
+    lb = lm = 0.0
+    for h in (0, 1):
+        if st[p][h] >= 1:
+            lb += _hit(st[p], h) * transition(D[h], st[w][h], 2, 0)
+            lm += _hit(D, h) * transition(D[h], st[w][h], 1, 0)
+    return lb, lm
 
 
 def p_lost(st, parent, w, event_at_w, doubled=None):
@@ -452,6 +585,8 @@ def snv_option_kinds(st, ch, parent, w, event_at_w, cap=256, doubled=None):
     segment, or after it (or with no change on the edge). A vector can come from both
     (see snv_option_table)."""
     table, _ = snv_option_table(st, ch, parent, w, event_at_w, cap, doubled)
+    if is_dev(st, parent, w, doubled):  # before = before the doubling or between it and the event
+        return {v: (e[0] or e[1], e[2]) for v, e in table.items()}
     return {v: (e[0], e[1]) for v, e in table.items()}
 
 
@@ -469,8 +604,9 @@ def snv_option_priors(st, ch, parent, w, event_at_w, cap=256, doubled=None):
     table, trunc = snv_option_table(st, ch, parent, w, event_at_w, cap, doubled)
     keys = sorted(table)
     O = np.array(keys, dtype=int).reshape(-1, len(parent))
-    kinds = np.array([table[v][:2] for v in keys], dtype=bool).reshape(-1, 2)
-    P = np.array([table[v][2:] for v in keys], dtype=float).reshape(-1, 2)
+    n = 3 if is_dev(st, parent, w, doubled) else 2  # three SNV birth positions on a doubling edge with an event
+    kinds = np.array([table[v][:n] for v in keys], dtype=bool).reshape(-1, n)
+    P = np.array([table[v][n:] for v in keys], dtype=float).reshape(-1, n)
     return O, kinds, P, trunc
 
 

@@ -53,6 +53,15 @@ def test_recurrent_trees_fail_loudly_where_events_must_be_unique():
         t.node_of()
     with pytest.raises(ValueError):
         t.remove(("s", 0, (2, 1)), np.ones((1, 4)) / 4)
+    # with the clone named, the copy-number event (key, clone) is removed; clusters and doublings stay unique
+    assert t.instances() == {("s", 0, (2, 1)): [2, 3]}
+    assert t.node_of(cn=False) == {("c", 0): 1, ("c", 1): 3}
+    t2, u2, gone = t.remove(("s", 0, (2, 1)), np.ones((1, 4)) / 4, at=3)
+    assert gone is None and t2.cn == [{}, {}, {0: (2, 1)}, {}] and t2.clusters == t.clusters
+    t3, u3, gone = t.remove(("s", 0, (2, 1)), np.ones((1, 4)) / 4, at=2)
+    assert gone == 2 and t3.k == 3 and t3.cn == [{}, {}, {0: (2, 1)}] and np.isclose(u3[0, 1], 0.5)
+    with pytest.raises(ValueError):
+        t.remove(("s", 0, (2, 1)), np.ones((1, 4)) / 4, at=1)
     # the canonical key tells apart trees whose clones carry the same events
     a = Tree([-1, 0, 1, 1, 2], [set(), {0}, {1}, set(), set()], [{}, {}, {0: (2, 1)}, {0: (2, 1)}, {0: (3, 1)}])
     b = Tree([-1, 0, 1, 1, 3], [set(), {0}, {1}, set(), set()], [{}, {}, {0: (2, 1)}, {0: (2, 1)}, {0: (3, 1)}])
@@ -60,22 +69,20 @@ def test_recurrent_trees_fail_loudly_where_events_must_be_unique():
     assert a.key() != b.key() and b.key() == c.key()
 
 
-def test_search_with_recurrence_supports_fixed_u_steps_only():
+def test_search_with_recurrence_sets_the_core_and_needs_the_segment_step_for_a_budget():
     from sapling.cn.grow import Search
     pytest.importorskip("sapling.cn._core")
     bulk = _hand_bulk()
     off = Search(bulk, beam=2, workers=2, merge_rows=True, log=None)
-    assert not off.recurrence and not off.scorer.recurrence()
-    srch = Search(bulk, beam=2, workers=2, merge_rows=True, segment_step="on", recurrence="on", log=None)
-    assert srch.scorer.recurrence()
+    assert not off.recurrence and not off.scorer.recurrence() and off.budget is None and off.parallel_m == 3
+    srch = Search(bulk, beam=2, workers=2, merge_rows=True, segment_step="on", recurrence="on", budget=5, m=30, log=None)
+    assert srch.scorer.recurrence() and srch.budget == 5 and srch.parallel_m == 30
+    with pytest.raises(ValueError):
+        Search(bulk, beam=2, workers=2, merge_rows=True, recurrence="on", budget=5, log=None)
+    # growth and polishing no longer raise on recurrent trees (tests/test_cn_budget_search.py)
     t = _recurrent_hand_trees()[0]
     u = np.full((bulk.num_samples, t.k), 1.0 / t.k)
-    with pytest.raises(NotImplementedError):
-        srch.grow(4)
-    with pytest.raises(NotImplementedError):
-        srch.polish(t, u, 1.0, 0.0)
-    with pytest.raises(NotImplementedError):
-        srch._polish_moves(t, u)
+    assert srch._polish_moves(t, u)
 
 
 # ------------------------------------------------------------------ scoring with a recurrent state

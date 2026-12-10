@@ -51,7 +51,7 @@ from . import _core, moves as mv
 from .data import NORMAL, load_bulk, load_truth
 from .filter import FrequencyFilter, prevalence_bounds
 from .run import ancestor_agreement, fmt, relations
-from .tree import Tree, p_lost, snv_option_kinds, snv_option_priors, tree_events
+from .tree import Tree, is_dev, p_lost, p_lost_dev, snv_option_kinds, snv_option_priors, tree_events
 
 
 # ---------------------------------------------------------------------- scoring
@@ -164,7 +164,10 @@ def choose_multiplicities(bulk, tree, u, options, omega=None, error_rate=0.0):
 
 
 def _den(om, lost):
-    """sum_j omega_j (1 - P(lost | j)), P(lost | after) = 0: the prior mass of the present SNVs."""
+    """sum_j omega_j (1 - P(lost | j)), P(lost | after) = 0: the prior mass of the present SNVs. Three SNV birth
+    positions (a doubling edge with an event on the segment): lost = (P(lost | before), P(lost | mid))."""
+    if len(om) == 3:
+        return om[0] * (1.0 - lost[0]) + om[1] * (1.0 - lost[1]) + om[2]
     return om[0] * (1.0 - lost) + om[1]
 
 
@@ -172,12 +175,16 @@ def _neg_log_prior(g, om):
     """-log prior(o) of every option o: (omega_before P(o | before) + omega_after P(o | after))
     over sum_j omega_j (1 - P(lost | j)), the prior conditioned on the SNV being present."""
     den = _den(om, g["lost"])
+    if len(om) == 3:
+        return np.array([-math.log((om[0] * pb + om[1] * pm + om[2] * pa) / den) for pb, pm, pa in g["P"].tolist()])
     return np.array([-math.log((om[0] * pb + om[1] * pa) / den) for pb, pa in g["P"].tolist()])
 
 
 def _initial_omega(options):
-    """Uniform SNV birth weights where the edge changes the segment, else 'after' only."""
-    return {key: (0.5, 0.5) if g["event"] else (0.0, 1.0) for key, g in options.items()}
+    """Uniform SNV birth weights where the edge changes the segment, else 'after' only (three positions on a doubling
+    edge with an event on the segment: 1/3 each)."""
+    return {key: ((1.0 / 3, 1.0 / 3, 1.0 / 3) if g["P"].shape[1] == 3 else (0.5, 0.5)) if g["event"] else (0.0, 1.0)
+            for key, g in options.items()}
 
 
 def omega_objective(pb, pa, lost, x, alpha):
@@ -218,6 +225,54 @@ def omega_step(pb, pa, lost, x, alpha, steps=100, tol=1e-12):
     return y if omega_objective(pb, pa, lost, y, alpha) <= omega_objective(pb, pa, lost, x, alpha) else x
 
 
+def omega_objective3(P, lost, om, alpha):
+    """omega_objective with three SNV birth positions (before the doubling, between it and the event, after the
+    event): F = -sum_i log((sum_j om_j P_ij) / den) - alpha sum_j log om_j, den = sum_j om_j (1 - P(lost | j))."""
+    den = _den(om, lost)
+    f = 0.0
+    for pb, pm, pa in P:
+        f -= math.log((om[0] * pb + om[1] * pm + om[2] * pa) / den)
+    return f - alpha * (math.log(om[0]) + math.log(om[1]) + math.log(om[2]))
+
+
+def omega_step3(P, lost, om, alpha, steps=100, tol=1e-12, bisect=100):
+    """omega_step with three SNV birth positions (the minorize-maximize of omega_step): responsibilities
+    R_j = sum_i om_j P_ij / sum_j' om_j' P_ij' bound the numerator (EM), the tangent at om bounds the concave
+    n log den; the bound's minimizer on the simplex is y_j = (R_j + alpha) / (lam + g_j), g_j = n (1 - lost_j) / den,
+    lam by bisection so that sum_j y_j = 1. Iterated while om moves by more than tol (at most `steps`); kept only if F
+    did not increase. Same operations as the C++ core (Scorer::omega_step3)."""
+    n = float(len(P))
+    g1 = (1.0 - lost[0], 1.0 - lost[1], 1.0)
+    y = tuple(om)
+    for _ in range(steps):
+        R = [0.0, 0.0, 0.0]
+        for p in P:
+            sm = y[0] * p[0] + y[1] * p[1] + y[2] * p[2]
+            for j in range(3):
+                R[j] += y[j] * p[j] / sm
+        den = y[0] * g1[0] + y[1] * g1[1] + y[2] * g1[2]
+        g = [n * g1[j] / den for j in range(3)]
+        a = [R[j] + alpha for j in range(3)]
+        A = a[0] + a[1] + a[2]
+        lo, hi = max(A - max(g), -min(g)), A - min(g)
+        for _ in range(bisect):
+            mid = 0.5 * (lo + hi)
+            f = a[0] / (mid + g[0]) + a[1] / (mid + g[1]) + a[2] / (mid + g[2])
+            if f > 1.0:
+                lo = mid
+            else:
+                hi = mid
+        lam = 0.5 * (lo + hi)
+        z = [a[j] / (lam + g[j]) for j in range(3)]
+        sz = z[0] + z[1] + z[2]
+        nxt = (z[0] / sz, z[1] / sz, z[2] / sz)
+        moved = max(abs(nxt[j] - y[j]) for j in range(3))
+        y = nxt
+        if moved <= tol:
+            break
+    return y if omega_objective3(P, lost, y, alpha) <= omega_objective3(P, lost, om, alpha) else tuple(om)
+
+
 def _update_omega(options, chosen, omega, alpha):
     """The SNV birth weights of every group with a change on its edge after an omega_step from
     the current ones, given the chosen options."""
@@ -227,6 +282,9 @@ def _update_omega(options, chosen, omega, alpha):
             out[key] = (0.0, 1.0)
             continue
         P = g["P"][chosen[key]]
+        if P.shape[1] == 3:
+            out[key] = omega_step3(P.tolist(), g["lost"], omega[key], alpha)
+            continue
         x = omega_step(P[:, 0].tolist(), P[:, 1].tolist(), g["lost"], omega[key][0], alpha)
         out[key] = (x, 1.0 - x)
     return out
@@ -243,7 +301,10 @@ def _prior_term(bulk, options, chosen, omega, alpha):
         tot += x
     for key in sorted(options):
         if options[key]["event"]:
-            tot -= alpha * (math.log(omega[key][0]) + math.log(omega[key][1]))
+            if len(omega[key]) == 3:
+                tot -= alpha * (math.log(omega[key][0]) + math.log(omega[key][1]) + math.log(omega[key][2]))
+            else:
+                tot -= alpha * (math.log(omega[key][0]) + math.log(omega[key][1]))
     return tot
 
 
@@ -264,7 +325,8 @@ def snv_groups(bulk, tree):
                 O, kinds, P, trunc = snv_option_priors(st[s], ch, tree.parent, w, ev, doubled=dbl)
                 if len(O) == 0:
                     return None
-                options[(c, s)] = dict(idx=idx, O=O, kinds=kinds, P=P, lost=p_lost(st[s], tree.parent, w, ev, dbl),
+                lost = p_lost_dev(st[s], tree.parent, w) if P.shape[1] == 3 else p_lost(st[s], tree.parent, w, ev, dbl)
+                options[(c, s)] = dict(idx=idx, O=O, kinds=kinds, P=P, lost=lost,
                                        event=ev, truncated=trunc)
     return options
 
@@ -390,7 +452,8 @@ class Search:
                  kappa_reuse="off", batch_accept="off", error_rate=0.0, doubling="on", trunk="majority",
                  growth_events="all", segment_step="off", prescreen_keep=50, prescreen_usage="expand", cluster_step="off",
                  cluster_sweep="on", prescreen_clusters="off", prescreen_cluster_keep=50, option_cache="on",
-                 recurrence="off", segment_states="called"):
+                 recurrence="off", segment_states="called", budget=None, m=3, budget_schedule="fixed",
+                 doubling_events="off"):
         """Candidates are screened with one round of alternation and at most screen_iterations
         iterations of fastppm-CN per sample; the best screen * beam of a growth step (screen * 5
         when polishing) are scored fully.
@@ -436,15 +499,36 @@ class Search:
         recorded, but every move is screened).
 
         recurrence "on": a copy-number event (s, B) may lie on several edges (Tree.valid(recurrence=True); the C++
-        core's segment moves likewise). Supported with it on: full scoring, the fixed-u steps (segment_step,
-        cluster_step, fixed_u_steps) and the segment step under a budget of events (budget_step). Growth and
-        structural polishing raise NotImplementedError (their moves assume each event on one edge).
+        core's segment moves likewise). A copy-number event is then (key, clone) (Tree.instances): growth moves one
+        such event into a new clone (_event_sources), polishing moves clones with their events, and parallel events
+        arise only in the segment step (budget_step); the tree-level search adds no copy of an event.
+
+        budget: None (no budget) or E, the most events a tree may have (Tree.num_events: every (edge, segment)
+        copy-number event and every doubling count 1). With a budget, the segment step of fixed_u_steps is
+        budget_step(E) (needs segment_step "on"); the start tree is brought to at most E events before growth, every
+        tree the beam keeps has at most E events (a growth extension may have E + 1; the budget step after the growth
+        step then forces a removal), and polishing moves that give more than E events are left out. m: the parallel
+        events computed fully per add in budget_step (the pre-screen keeps the best m by the state-fraction term).
 
         segment_states: the states the copy-number moves of the segment step (segment_step, and budget_step by
         default) may set on segment s. "called": the called states bulk.cn_events(s) (not (1, 1)); "called+normal":
         also (1, 1) when some sample's call on s has mu_(1,1) > 0; "wide" (budget_step only): also the state of every
         clone on s ((1, 1) and states reached by a doubling, called or not). The budget step also lets moves set a
-        state already set by an event of s."""
+        state already set by an event of s.
+
+        budget_schedule (with a budget E): "fixed", every step uses E; "linear", the budget at k clones is
+        E_k = round(E_0 + (E - E_0) (k - k_0) / (K - k_0)) (budget_at), k_0 and E_0 the clone and event counts of the
+        start tree and K the clone count grow() grows to: every tree kept at step k has at most E_k events, budget_step
+        and polishing at step k use E_k; after grow() the budget is E again (a final polish uses E).
+
+        doubling_events "on": a copy-number event may lie on a doubling edge and acts after the doubling (the state of
+        s at w is the event's state, else (2a, 2b)); it must change the doubled state, a lost allele stays lost, at
+        most one doubling per root path stays (Tree.valid with Tree.dev). The budget step (C++ core) places events on
+        doubling edges like on any other edge, a doubling may go on a clone with copy-number events (Tree.has_slot),
+        and polishing may add a doubling at the budget (the next budget step makes room with its forced drops). An SNV
+        on such an edge with an event on its segment has three SNV birth positions (before the doubling, between it
+        and the event, after the event; tree.snv_option_table), weighted by omega like the two positions elsewhere.
+        "off": as before."""
         self.bulk, self.beam, self.screen, self.log = bulk, beam, screen, log
         bulk.groups = _groups(bulk)
         self.events = all_events(bulk)
@@ -493,6 +577,17 @@ class Search:
         self.recurrence = recurrence == "on"
         if self.recurrence:
             self.scorer.set_recurrence(True)
+        self.budget = None if budget is None else int(budget)
+        if self.budget is not None and not self.segment_step_on:
+            raise ValueError("a budget needs segment_step on (the budget step takes the segment step's place)")
+        self.parallel_m = int(m)
+        if budget_schedule not in ("fixed", "linear") or doubling_events not in ("off", "on"):
+            raise ValueError("budget_schedule must be fixed/linear and doubling_events off/on")
+        self.budget_schedule = budget_schedule
+        self._E = self.budget  # the budget of the current step (budget_schedule linear: E_k during grow)
+        self.doubling_events = doubling_events == "on"
+        if self.doubling_events:
+            self.scorer.set_doubling_events(True)
         self._kappa = {}  # Tree.key -> kappa of every sample in the tree's last full score (kappa_reuse)
         self.solves = 0
         if reuse not in ("off", "on") or move_filter not in ("off", "shadow", "on"):
@@ -595,20 +690,42 @@ class Search:
     def _new_clone_candidates(self, tree, u, with_events=False):
         """Trees with one more clone, which carries one event moved or added to it (growth_events "clusters": an
         SNV cluster or a doubling only). with_events: (tree, usages, event) triples."""
-        if self.recurrence:
-            raise NotImplementedError("growth and structural moves with recurrence on are not supported")
         S, out = self.bulk.num_segments, []
-        node = tree.node_of() if tree.has_doubling else None
-        for e in self.events_of(tree):
+        for e, v in self._event_sources(tree):
             if self.growth_events == "clusters" and e[0] not in ("c", "d"):
                 continue
-            t_minus, u_minus, contracted = tree.remove(e, u)
+            t_minus, u_minus, contracted = tree.remove(e, u, self._at(e, v))
             if contracted is not None:
                 continue  # e was the only event of its clone: moving it does not add a clone
             # a copy-number event below doubling d that is not in the tree is added only below d
-            ext = t_minus.expand(e, u_minus, S, new_clone=True, existing=False, region_only=node is not None and e not in node)
+            ext = t_minus.expand(e, u_minus, S, new_clone=True, existing=False,
+                                 region_only=tree.has_doubling and v is None, recurrence=self.recurrence)
             out += [(x, uu, e) for x, uu in ext] if with_events else ext
         return out
+
+    def _event_sources(self, tree):
+        """(event, clone carrying it or None) for the events moved or added in growth, in the order of events_of: a
+        cluster or doubling with its clone (None: not in the tree); with recurrence, a copy-number event key once per
+        clone that carries it in its region (Tree.instances; each such (key, clone) is moved), or once with None if no
+        clone does (it is added). Without recurrence every key has at most one clone, so this is events_of with
+        node_of. No second instance of a key already in the tree is added: parallel events arise only in the budget
+        step."""
+        evs = self.events_of(tree)
+        node = tree.node_of(cn=not self.recurrence)
+        if not self.recurrence:
+            return [(e, node.get(e)) for e in evs]
+        inst, out = tree.instances(), []
+        for e in evs:
+            if e[0] == "s":
+                out += [(e, v) for v in inst.get(e, [])] or [(e, None)]
+            else:
+                out.append((e, node.get(e)))
+        return out
+
+    def _at(self, e, v):
+        """The `at` argument of Tree.remove for event e of clone v: the clone for a copy-number event with
+        recurrence, else None (remove finds it)."""
+        return v if self.recurrence and e[0] == "s" and v is not None else None
 
     GRID = (0.0, 0.25, 0.5, 0.75, 1.0)  # shares of the new clone in its parent's usage (prescreen_usage "grid")
 
@@ -626,20 +743,18 @@ class Search:
 
         The copy-number extensions are enumerated and pre-screened in the C++ core (Scorer.prescreen_extensions);
         only those kept are built as trees. The same extensions, gains and order as _extensions_py."""
-        if self.recurrence:
-            raise NotImplementedError("growth and structural moves with recurrence on are not supported")
         if self.growth_events != "prescreen":
             return self._new_clone_candidates(tree, u)
         t0 = time.time()
         S = self.bulk.num_segments
-        node = tree.node_of()
         dnode = {d: v for v, d in enumerate(tree.dbl) if d is not None}
-        evs = self.events_of(tree)
+        srcs = self._event_sources(tree)
+        evs = [e for e, _ in srcs]
         cn_items = []
-        for e in evs:
+        for e, v in srcs:
             if e[0] != "s":
                 continue
-            frm = node.get(e, -1)
+            frm = -1 if v is None else v
             region = -2 if frm >= 0 or len(e) < 4 else dnode[e[3]]
             cn_items.append((e[1], e[2][0], e[2][1], frm, region))
         grid = self.prescreen_usage == "grid"
@@ -659,7 +774,7 @@ class Search:
         # build the kept extensions, in the order of _new_clone_candidates
         out, it = [], 0
         ncn = 0
-        for e in evs:
+        for e, src in srcs:
             if e[0] != "s":
                 if self.growth_events == "clusters" and e[0] not in ("c", "d"):
                     continue
@@ -669,7 +784,7 @@ class Search:
                 if by_cl is not None and e[0] == "c":
                     for kind, p, v, a in by_cl.get(e[1], []):
                         x, uu = t_minus.expand_at(e, u_minus, ("leaf", p) if kind == 0 else ("split", p, v))
-                        if x is None or not x.valid(S):
+                        if x is None or not x.valid(S, recurrence=self.recurrence):
                             continue
                         if a >= 0:
                             w = x.k - 1
@@ -678,13 +793,13 @@ class Search:
                         out.append((x, uu))
                     continue
                 out += t_minus.expand(e, u_minus, S, new_clone=True, existing=False,
-                                      region_only=tree.has_doubling and e not in node)
+                                      region_only=tree.has_doubling and src is None, recurrence=self.recurrence)
                 continue
             qs = by_item.get(it, [])
             it += 1
             if not qs:
                 continue
-            t_minus, u_minus, _ = tree.remove(e, u)
+            t_minus, u_minus, _ = tree.remove(e, u, self._at(e, src))
             for q in qs:
                 _, kind, p, v, L, a = res[q]
                 x, uu = t_minus.expand_at(e, u_minus, ("leaf", p) if kind == 0 else ("split", p, v))
@@ -699,6 +814,7 @@ class Search:
         ps["cn"] += len(res)
         ps["kept"] += ncn
         ps["seconds"] += time.time() - t0
+        self._last_items = len(cn_items)  # copy-number pre-screen items of this tree (logged per growth step)
         return out
 
     def _prescreen_cluster_extensions(self, tree, u, evs, grid):
@@ -778,27 +894,78 @@ class Search:
         """Beam search from 2 to k clones (the normal clone included). Returns the final beam
         as (tree, usages, loss, lower bound), best first. self.history gets the best tree of
         every step, as (tree, usages, loss, lower bound)."""
-        if self.recurrence:
-            raise NotImplementedError("growth with recurrence on is not supported")
+        try:
+            return self._grow(k)
+        finally:
+            self._E = self.budget  # after growth (a final polish): E
+
+    def budget_at(self, kk, K, k0, E0):
+        """The budget of the step to kk clones: E (budget_schedule fixed), or
+        E_k = round(E_0 + (E - E_0) (kk - k_0) / (K - k_0)) (linear)."""
+        if self.budget is None or self.budget_schedule == "fixed":
+            return self.budget
+        if K <= k0:
+            return self.budget
+        return int(round(E0 + (self.budget - E0) * (kk - k0) / (K - k0)))
+
+    def _with_dev(self, tree):
+        """The tree with Tree.dev set to doubling_events (a copy if it differs)."""
+        if tree.dev == self.doubling_events:
+            return tree
+        t = tree.copy()
+        t.dev = self.doubling_events
+        return t
+
+    def _grow(self, k):
         P = self.bulk.num_samples
-        t0 = start_tree(self.bulk, self.trunk)
+        t0 = self._with_dev(start_tree(self.bulk, self.trunk))
+        k0, E0 = t0.k, t0.num_events()
+        self._E = self.budget_at(k0, k, k0, E0)
+        self.budget_log = [dict(k=k0, E=self._E)]
+        if self.log and self.budget is not None and self.budget_schedule == "linear":
+            self.log(f"  budget schedule linear: k_0={k0}, E_0={E0}, K={k}, E={self.budget}; E_k "
+                     f"{[(x, self.budget_at(x, k, k0, E0)) for x in range(k0, k + 1)]}")
         self._ctx = "growth"
         r = self._map([(t0, np.tile([0.2, 0.8], (P, 1)))])[0]
         beam = [(t0, r[2], r[0], r[1])]
+        if self.budget is not None and t0.num_events() > self._E:
+            if self.log:
+                self.log(f"  start tree: {t0.num_events()} events, loss {r[0]:.1f}; budget step to E={self._E}")
+            t1, u1, l1, lo1, info = self.budget_step(t0, r[2], r[0], r[1], self._E, where="start tree")
+            if info["over"]:
+                raise RuntimeError(f"the start tree cannot be brought to {self._E} events")
+            beam = [(t1, u1, l1, lo1)]
         self.history = [beam[0]]
         start = time.time()
         for kk in range(3, k + 1):
+            self._E = self.budget_at(kk, k, k0, E0)
+            if self.log and self.budget is not None and self.budget_schedule == "linear":
+                self.log(f"  {kk} clones (step start): budget E_k={self._E}")
             cands = []
             self._prescreen_rank = {}
+            per_tree, items = [], []
+            tstep = time.time()
             for t, u, *_ in beam:
                 ka = self._kappa.get(t.key())
-                cands += [(x, uu, ka) for x, uu in self._extensions(t, u)]
+                self._last_items = None
+                ext = self._extensions(t, u)
+                per_tree.append(len(ext))
+                items.append(self._last_items)
+                cands += [(x, uu, ka) for x, uu in ext]
             cands = _dedupe(cands)
+            if self.log and (self.recurrence or self.budget is not None):
+                self.log(f"  {kk} clones (step start): {len(beam)} beam trees with {[b[0].num_events() for b in beam]} "
+                         f"events; extensions per beam tree {per_tree} (copy-number pre-screen items {items}), "
+                         f"{len(cands)} distinct candidates, {time.time() - tstep:.1f}s; screening")
             kappa = [c[2] for c in cands]
             cands = [(x, uu) for x, uu, _ in cands]
             self._ctx = "growth"
             res = self._screened(cands, self.screen * self.beam, kappa=kappa)
             ranked = sorted(zip(cands, res), key=lambda x: x[1][0])
+            if self.log and (self.recurrence or self.budget is not None):
+                self.log(f"  {kk} clones (screened): {len(cands)} screened, {self.screen * self.beam} scored fully, best "
+                         f"{ranked[0][1][0]:.1f} with {ranked[0][0][0].num_events()} events, {time.time() - tstep:.1f}s; "
+                         f"budget steps / polishing of the kept trees")
             kept = [(t, r[2], r[0], r[1]) for (t, _), r in ranked[: self.beam] if np.isfinite(r[0])]
             if not kept:
                 raise RuntimeError(f"no valid tree with {kk} clones")
@@ -828,17 +995,30 @@ class Search:
                 self.stats["dup_polish"][1] += int(dup)
                 self.stats["dup_polish"][2] += (time.time() - tp) if dup else 0.0
             beam = _dedupe(beam)
+            if self.budget is not None:  # a tree left above E (no valid removal: budget_step's "over") leaves the beam
+                over = [b for b in beam if b[0].num_events() > self._E]
+                if over and self.log:
+                    self.log(f"  {kk} clones: {len(over)} kept trees above E={self._E} events dropped")
+                beam = [b for b in beam if b[0].num_events() <= self._E]
+                if not beam:
+                    raise RuntimeError(f"no tree with {kk} clones and at most {self._E} events")
             distinct, tries, added = len(beam), 0, 0
             if self.refill != "off" and len(beam) < self.beam:
                 tries, added = self._refill(beam, cands, ranked, len(kept), kk, visited,
                                             polish=self.refill == "polished" and n_pol == len(kept))
             beam = sorted(beam, key=lambda b: b[2])
-            self.step_log.append(dict(k=kk, distinct=distinct, tries=tries, added=added))
+            self.step_log.append(dict(k=kk, distinct=distinct, tries=tries, added=added, candidates=len(cands),
+                                      per_tree=per_tree, items=items, events=[b[0].num_events() for b in beam]))
+            if self.budget_schedule != "fixed" and self.budget is not None:
+                self.step_log[-1]["E"] = self._E
             self.history.append(beam[0])
             if self.log:
                 ref = f", refill {added} of {tries} tried" if self.refill != "off" and distinct < self.beam else ""
+                ev = f", events {beam[0][0].num_events()}" if self.budget is not None or self.recurrence else ""
+                if self.budget is not None and self.budget_schedule != "fixed":
+                    ev += f" (E_k={self._E})"
                 self.log(f"  {kk} clones: {len(cands)} candidates, {n_pol} of {len(kept)} kept trees polished, "
-                         f"{distinct} distinct{ref}, best {beam[0][2]:.1f}, {time.time() - start:.1f}s")
+                         f"{distinct} distinct{ref}, best {beam[0][2]:.1f}{ev}, {time.time() - start:.1f}s")
         return beam
 
     def _refill(self, beam, cands, ranked, n_kept, kk, visited, polish):
@@ -901,8 +1081,7 @@ class Search:
         S = self.bulk.num_segments
         if not tree.valid(S, recurrence=self.recurrence):
             return False
-        st = tree.states(S)
-        return all(st[s][tree.parent[v]] != b for v in range(1, tree.k) for s, b in tree.cn[v].items())
+        return all(tree.base_state(v, s, S) != b for v in range(1, tree.k) for s, b in tree.cn[v].items())
 
     def _clone_moves(self, tree, u):
         """Trees with the same number of clones, from moves of whole clones:
@@ -910,23 +1089,20 @@ class Search:
         (b) remove a clone (its children attach to its parent) and put everything on its edge on
             a new clone, as a leaf or splitting an edge;
         (c) swap everything on the edges of two clones."""
-        if self.recurrence:
-            raise NotImplementedError("growth and structural moves with recurrence on are not supported")
         return [(t, uu) for _, t, uu, _ in mv.clone_moves(tree, u)]
 
     def _event_moves(self, tree, u):
         """Trees with the same number of clones, from moving one event (or dropping a
         copy-number event)."""
-        if self.recurrence:
-            raise NotImplementedError("growth and structural moves with recurrence on are not supported")
-        return [(t, uu) for _, t, uu, _ in mv.event_moves(tree, u, self.events_of(tree), self.bulk.num_segments)]
+        return [(t, uu) for _, t, uu, _ in mv.event_moves(tree, u, self.events_of(tree), self.bulk.num_segments,
+                                                         recurrence=self.recurrence)]
 
     def _polish_moves(self, tree, u):
         """(tree, usages, kind, descriptor, involved labels) of every valid move, without repeats. With the segment
         step on, the single-event moves are those of clusters and doublings only (the segment step places the
-        copy-number events)."""
-        if self.recurrence:
-            raise NotImplementedError("structural moves with recurrence on are not supported")
+        copy-number events). With a budget, moves that give more than E events (a new doubling at E) are left out.
+        With recurrence, clone moves carry the clone's copy-number events (a move is left out if one of them no longer
+        changes its clone's state: _ok)."""
         S = self.bulk.num_segments
         events = self.events_of(tree)
         if self.segment_step_on:
@@ -934,7 +1110,9 @@ class Search:
         if self.cluster_step_on and not self.cluster_sweep:
             events = [e for e in events if e[0] != "c"]
         cands = [(t, uu, "clone", d, inv) for d, t, uu, inv in mv.clone_moves(tree, u)]
-        cands += [(t, uu, "event", d, inv) for d, t, uu, inv in mv.event_moves(tree, u, events, S)]
+        cands += [(t, uu, "event", d, inv) for d, t, uu, inv in mv.event_moves(tree, u, events, S, recurrence=self.recurrence)]
+        if self.budget is not None and not self.doubling_events:  # doubling_events on: a doubling may be added at E
+            cands = [c for c in cands if c[0].num_events() <= self._E]
         return [c for c in _dedupe(cands) if c[0].key() != tree.key() and self._ok(c[0])]
 
     def polish(self, tree, u, loss, lower, max_sweeps=50, log=True, ctx="polish-final", where="", visited=None):
@@ -961,9 +1139,8 @@ class Search:
         stops and returns None when its current tree is one an earlier polish of the step went
         through: from there it would most likely end where that polish ended, a tree the beam
         has already. The keys of its own current trees are added to `visited` at the end."""
-        if self.recurrence:
-            raise NotImplementedError("structural polishing with recurrence on is not supported")
         S, keep, reuse = self.bulk.num_segments, self.screen * 5, self.reuse == "on"
+        tree = self._with_dev(tree)
         n_top = self.reuse_top * keep
         self._ctx = ctx
         if reuse:
@@ -1064,6 +1241,9 @@ class Search:
             if self.batch_accept:
                 tree, u, loss, lower = self._batch(cands, res, j, prev_lower, tree, u, loss, lower, done, ctx, where, log)
             full_next = False
+        if self._E is not None and tree.num_events() > self._E:  # a doubling added at E, max_sweeps reached: make room
+            tree, u, loss, lower, steps = self.fixed_u_steps(tree, u, loss, lower, where=where, log=log)
+            done += steps
         self._cache = None
         if visited is not None:
             visited.update(trail)
@@ -1200,7 +1380,8 @@ class Search:
         done = []
         while True:
             changed = False
-            for name, on, step in (("segment", self.segment_step_on, self.segment_step),
+            seg = self.segment_step if self.budget is None else self._budget_segment_step
+            for name, on, step in (("segment", self.segment_step_on, seg),
                                    ("cluster", self.cluster_step_on, self.cluster_step)):
                 if not on:
                     continue
@@ -1210,6 +1391,13 @@ class Search:
             if not changed or not (self.segment_step_on and self.cluster_step_on):
                 break
         return tree, u, loss, lower, done
+
+    def _budget_segment_step(self, tree, u, loss, lower, where="", log=True):
+        """The segment step of fixed_u_steps under the budget: budget_step(E) to convergence. Returns (tree, u, loss,
+        lower, passes that changed the tree)."""
+        key = tree.key()
+        tree, u, loss, lower, info = self.budget_step(tree, u, loss, lower, self._E, where=where, log=log)
+        return tree, u, loss, lower, (info["kept"] if tree.key() != key else 0)
 
     @staticmethod
     def _budget_allocate(res, N, E, tol=1e-9):
@@ -1310,7 +1498,7 @@ class Search:
             return self._add_states
         raise ValueError(f"states must be called, called+normal or wide, not {states!r}")
 
-    def budget_step(self, tree, u, loss, lower, E, m=3, max_passes=100, add_seq=3, rm_seq=None, max_moves=1000,
+    def budget_step(self, tree, u, loss, lower, E, m=None, max_passes=100, add_seq=3, rm_seq=None, max_moves=1000,
                     fallback_max=40, states=None, where="", log=True):
         """The segment step under a budget of E events (every (edge, segment) copy-number event and every doubling
         count 1; Tree.num_events), copy-number events only (clusters, doublings and the topology stay).
@@ -1335,6 +1523,8 @@ class Search:
         states on s are those of every clone on s, which adds (1, 1) and the states reached by a doubling.
         Returns (tree, u, loss, lower, info) with info dict(passes, kept, forced, history: per pass a dict)."""
         S, st = self.bulk.num_segments, self.stats["budget"]
+        tree = self._with_dev(tree)
+        m = self.parallel_m if m is None else m
         states = self.segment_states if states is None else states
         self._states_for(states)
         st["steps"] += 1
@@ -1625,6 +1815,22 @@ def main():
     ap.add_argument("--cluster-sweep", choices=["off", "on"], default="on",
                     help="with --cluster-step on: the single-cluster moves stay in the polishing sweeps (on) or leave them "
                          "(off)")
+    ap.add_argument("--recurrence", choices=["off", "on"], default="off",
+                    help="a copy-number event (s, B) may lie on several edges; parallel events arise only in the budget "
+                         "step (the tree-level search moves each (s, B, clone) as one event)")
+    ap.add_argument("--budget-schedule", choices=["fixed", "linear"], default="fixed",
+                    help="with --budget: fixed (every step uses E) or linear (E_k rises linearly from the start tree's "
+                         "event count at its clone count to E at the target clone count)")
+    ap.add_argument("--doubling-events", choices=["off", "on"], default="off",
+                    help="copy-number events may lie on a doubling edge (after the doubling); three SNV birth positions "
+                         "on such an edge")
+    ap.add_argument("--budget", type=int, default=None,
+                    help="at most this many events per tree (copy-number events and doublings count 1 each); the "
+                         "segment step becomes the budget step (needs --segment-step on). Default: no budget")
+    ap.add_argument("--segment-states", choices=["called", "called+normal", "wide"], default="called",
+                    help="the states the segment step's (and budget step's) moves may set on a segment")
+    ap.add_argument("--parallel-m", type=int, default=3,
+                    help="with --budget: parallel events per add computed fully after the state-fraction pre-screen")
     ap.add_argument("--json", type=str)
     a = ap.parse_args()
     nu = resolve_error_rate(a.read_error, a.instance)
@@ -1639,7 +1845,9 @@ def main():
                   growth_events=a.growth_events, segment_step=a.segment_step, prescreen_keep=a.prescreen_keep,
                   prescreen_usage=a.prescreen_usage, cluster_step=a.cluster_step,
                   cluster_sweep=a.cluster_sweep, prescreen_clusters=a.prescreen_clusters,
-                  prescreen_cluster_keep=a.prescreen_cluster_keep, option_cache=a.option_cache)
+                  prescreen_cluster_keep=a.prescreen_cluster_keep, option_cache=a.option_cache,
+                  recurrence=a.recurrence, segment_states=a.segment_states, budget=a.budget, m=a.parallel_m,
+                  budget_schedule=a.budget_schedule, doubling_events=a.doubling_events)
     srch.stats["trunk"] = dict(mode=a.trunk, events=len(start_tree(bulk, a.trunk).cn[1]))
     srch.stats["doubling"] = a.doubling
     tt = true_tree(bulk, truth)
@@ -1667,7 +1875,10 @@ def main():
     beam = srch.grow(k)
     tree, u, loss, lower = beam[0]
     t_grow = time.time() - t0
-    grown = agreement(tree, tt, events)
+    def agree(t):  # ancestor relations need one edge per event (not defined for a tree with a recurrent event)
+        return agreement(t, tt, events) if not t.has_recurrence() else dict(all=float("nan"), cc=float("nan"),
+                                                                          ss=float("nan"), cs=float("nan"))
+    grown = agree(tree)
     print(f"  grown: loss {loss:.1f} ({loss - gt_fit:+.1f} from the refitted true tree), agreement {fmt(grown)}, {t_grow:.0f}s")
     finals = []
     for i, (t, uu, ls, lw) in enumerate(beam if a.final_polish == "beam" else beam[:1]):
@@ -1687,7 +1898,7 @@ def main():
         loss = float(lf[0])
     dt = time.time() - t0
     srch.close()
-    final = agreement(tree, tt, events)
+    final = agree(tree)
     print(f"  polished: loss {loss:.1f} ({loss - gt_fit:+.1f} from the refitted true tree), {len(moves)} moves, "
           f"agreement {fmt(final)}, {srch.solves} trees scored, {dt:.0f}s; doublings on the edges into clones "
           f"{[v for v in range(tree.k) if tree.dbl[v] is not None]}")

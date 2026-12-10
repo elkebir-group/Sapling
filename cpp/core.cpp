@@ -40,6 +40,7 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -133,10 +134,37 @@ double transition(int n, int n2, int k, int k2, bool dbl) {
 double hit(const State& st, int h) { return static_cast<double>(allele(st, h)) / static_cast<double>(st.first + st.second); }
 
 // An option of an SNV: from the SNV birth positions (before, after) of its edge, and its prior given each.
+// SNV birth weights given to segment_losses / cluster_losses: {(c, s): [omega_before]} (two positions) or
+// {(c, s): [before, mid, after]} (three positions)
+using Omega = std::map<std::pair<int, int>, std::vector<double>>;
+
+// {(c, s): omega_before (a float) or (before, mid, after)} from Python
+inline Omega omega_arg(const py::object& omega) {
+    Omega om;
+    for (auto item : omega.cast<py::dict>()) {
+        const auto key = item.first.cast<std::pair<int, int>>();
+        if (py::isinstance<py::float_>(item.second) || py::isinstance<py::int_>(item.second))
+            om[key] = {item.second.cast<double>()};
+        else
+            om[key] = item.second.cast<std::vector<double>>();
+    }
+    return om;
+}
+
 struct Entry {
     bool before = false, after = false;
     double pb = 0.0, pa = 0.0;
+    bool mid = false;   // three SNV birth positions (a doubling edge with an event on the segment): between them
+    double pm = 0.0;
 };
+
+// Whether the edge into w is a doubling that also carries a copy-number event on the segment (doubling_events on):
+// the state of w differs from the doubled parent state (port of sapling.cn.tree.is_dev).
+inline bool is_dev(const std::vector<State>& st, const std::vector<int>& parent, const std::vector<int>& dbl, int w) {
+    if (!dbl[w]) return false;
+    const State& a = st[parent[w]];
+    return st[w] != State{2 * a.first, 2 * a.second};
+}
 
 // Port of sapling.cn.tree.snv_option_table (same options, same order, same cap, same priors).
 struct Options {
@@ -145,12 +173,23 @@ struct Options {
     const std::vector<int>& dbl;                  // 1: the edge into the clone is a doubling
     int cap;
 
+    // whether the edge x -> y is a doubling with an event on the segment (doubling, then the event)
+    bool dev(int x, int y) const { return dbl[y] && st[y] != State{2 * st[x].first, 2 * st[x].second}; }
+    std::vector<int> edge_counts(int x, int y, int h, int c) const {
+        if (dev(x, y)) return counts(2 * allele(st[x], h), allele(st[y], h), 2 * c, false);
+        return counts(allele(st[x], h), allele(st[y], h), c, dbl[y] != 0);
+    }
+    double edge_transition(int x, int y, int h, int k, int k2) const {
+        if (dev(x, y)) return transition(2 * allele(st[x], h), allele(st[y], h), 2 * k, k2, false);
+        return transition(allele(st[x], h), allele(st[y], h), k, k2, dbl[y] != 0);
+    }
+
     // assignments for the strict subtree of x, given c mutated copies of allele h at x
     std::vector<Assign> below(int h, int x, int c) const {
         std::vector<std::vector<Assign>> per_child;
         for (int y : ch[x]) {
             std::vector<Assign> opts;
-            for (int cy : counts(allele(st[x], h), allele(st[y], h), c, dbl[y] != 0)) {
+            for (int cy : edge_counts(x, y, h, c)) {
                 for (const Assign& rest : below(h, y, cy)) {
                     Assign a{{y, cy}};
                     a.insert(a.end(), rest.begin(), rest.end());
@@ -180,6 +219,7 @@ struct Options {
     std::map<std::vector<int>, Entry> of(const std::vector<int>& parent, int w, bool event_at_w) const {
         const int k = parent.size(), p = parent[w];
         std::map<std::vector<int>, Entry> vecs;
+        if (is_dev(st, parent, dbl, w)) return of_dev(parent, w);
         for (int h = 0; h < 2; ++h) {
             std::vector<int> starts, bef;
             if (allele(st[w], h) >= 1) starts.push_back(1);                       // after the change
@@ -199,7 +239,7 @@ struct Options {
                     double pt = 1.0;
                     for (auto [y, cy] : rest) {
                         vec[y] = cy;
-                        pt *= transition(allele(st[parent[y]], h), allele(st[y], h), vec[parent[y]], cy, dbl[y] != 0);
+                        pt *= edge_transition(parent[y], y, h, vec[parent[y]], cy);
                     }
                     Entry& e = vecs[vec];
                     if (is_before) {
@@ -215,7 +255,72 @@ struct Options {
         }
         return {vecs.begin(), vecs.end()};
     }
+
+    // Port of sapling.cn.tree._dev_table: three SNV birth positions on a doubling edge with an event on the segment,
+    // before the doubling (pb), between the doubling and the event (pm), after the event (pa).
+    std::map<std::vector<int>, Entry> of_dev(const std::vector<int>& parent, int w) const {
+        const int k = parent.size(), p = parent[w];
+        const State D{2 * st[p].first, 2 * st[p].second};
+        std::map<std::vector<int>, Entry> vecs;
+        for (int h = 0; h < 2; ++h) {
+            const int xw = allele(st[w], h), xd = allele(D, h);
+            std::vector<int> aft, bef, mid;
+            if (xw >= 1) aft.push_back(1);
+            if (allele(st[p], h) >= 1)
+                for (int c : counts(xd, xw, 2, false))
+                    if (c >= 1) bef.push_back(c);
+            if (xd >= 1)
+                for (int c : counts(xd, xw, 1, false))
+                    if (c >= 1) mid.push_back(c);
+            std::vector<int> starts(aft);
+            starts.insert(starts.end(), bef.begin(), bef.end());
+            starts.insert(starts.end(), mid.begin(), mid.end());
+            std::sort(starts.begin(), starts.end());
+            starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+            for (int cw : starts) {
+                const bool ia = std::find(aft.begin(), aft.end(), cw) != aft.end();
+                const bool ib = std::find(bef.begin(), bef.end(), cw) != bef.end();
+                const bool im = std::find(mid.begin(), mid.end(), cw) != mid.end();
+                for (const Assign& rest : below(h, w, cw)) {
+                    std::vector<int> vec(k, 0);
+                    vec[w] = cw;
+                    double pt = 1.0;
+                    for (auto [y, cy] : rest) {
+                        vec[y] = cy;
+                        pt *= edge_transition(parent[y], y, h, vec[parent[y]], cy);
+                    }
+                    Entry& e = vecs[vec];
+                    if (ib) {
+                        e.before = true;
+                        e.pb += hit(st[p], h) * transition(xd, xw, 2, cw, false) * pt;
+                    }
+                    if (im) {
+                        e.mid = true;
+                        e.pm += hit(D, h) * transition(xd, xw, 1, cw, false) * pt;
+                    }
+                    if (ia) {
+                        e.after = true;
+                        e.pa += hit(st[w], h) * pt;
+                    }
+                }
+            }
+        }
+        return vecs;
+    }
 };
+
+// (P(lost | before), P(lost | mid)) on a doubling edge with an event on the segment (port of tree.p_lost_dev)
+inline std::pair<double, double> p_lost_dev(const std::vector<State>& st, const std::vector<int>& parent, int w) {
+    const int p = parent[w];
+    const State D{2 * st[p].first, 2 * st[p].second};
+    double lb = 0.0, lm = 0.0;
+    for (int h = 0; h < 2; ++h)
+        if (allele(st[p], h) >= 1) {
+            lb += hit(st[p], h) * transition(allele(D, h), allele(st[w], h), 2, 0, false);
+            lm += hit(D, h) * transition(allele(D, h), allele(st[w], h), 1, 0, false);
+        }
+    return {lb, lm};
+}
 
 // The options of a group as score_one and group_loss use them: multiplicity vectors (sorted) and their entries.
 struct OptTable {
@@ -442,8 +547,8 @@ public:
             for (int i = 0; i < n_; ++i)
                 for (int v = 0; v < k; ++v) Mg[i][v] = a.data()[i * k + v];
         }
-        std::map<std::pair<int, int>, double> om;
-        if (!omega.is_none()) om = omega.cast<std::map<std::pair<int, int>, double>>();
+        Omega om;
+        if (!omega.is_none()) om = omega_arg(omega);
         if (!Mg.empty() && prior_ && omega.is_none()) throw std::invalid_argument("with M and the prior, omega is needed");
         const SegTree ctx = seg_tree(tr);
         std::vector<double> out(S_);
@@ -494,8 +599,8 @@ public:
             for (int i = 0; i < n_; ++i)
                 for (int v = 0; v < k; ++v) Mg[i][v] = a.data()[i * k + v];
         }
-        std::map<std::pair<int, int>, double> om;
-        if (!omega.is_none()) om = omega.cast<std::map<std::pair<int, int>, double>>();
+        Omega om;
+        if (!omega.is_none()) om = omega_arg(omega);
         if (!Mg.empty() && prior_ && omega.is_none()) throw std::invalid_argument("with M and the prior, omega is needed");
         const SegTree ctx = seg_tree(tr);
         std::vector<std::vector<State>> st;
@@ -759,6 +864,10 @@ public:
     // (s, B) at most once per region (the default)
     void set_recurrence(bool on) { recurrence_ = on; }
     bool recurrence() const { return recurrence_; }
+    // doubling_events on: a copy-number event may lie on a doubling edge (it acts after the doubling); the segment and
+    // budget moves then place events on doubling edges like on any other edge
+    void set_doubling_events(bool on) { doubling_events_ = on; }
+    bool doubling_events() const { return doubling_events_; }
 
     // One pass of the segment step under a budget of events, at fixed u, for every segment s (in parallel):
     //   1. count-neutral moves (move one event of s to a clone without an event on s, change the state of one to a
@@ -831,7 +940,8 @@ private:
     double alpha_;
     bool merge_rows_, warm_state_, merge_clip_;
     double nu_;                                               // read-error rate (0: the binomial loss)
-    bool recurrence_ = false;                                 // a state may be set by several events of a segment
+    bool recurrence_ = false;
+    bool doubling_events_ = false;                            // copy-number events allowed on a doubling edge                                 // a state may be set by several events of a segment
     // option tables by key (table_of); cleared when it reaches option_cache_size_ entries
     bool option_cache_ = true;
     long option_cache_size_ = 200000;
@@ -951,12 +1061,19 @@ private:
         const std::vector<Entry>& E() const { return T->E; }
         double lost = 0.0;                  // P(lost | before): the all-zeros vector, not an option
         double wb = 0.0, wa = 1.0;          // SNV birth weights (before, after)
+        bool three = false;                 // three SNV birth positions (a doubling edge with an event on s)
+        double lostm = 0.0, wm = 0.0;       // P(lost | mid), omega_mid (three positions)
         std::vector<int> chosen;            // option of every SNV of the group
 
         // -log prior of every option: (omega_before P(o | before) + omega_after P(o | after)) / den
         std::vector<double> neg_log_prior() const {
             const auto& E = T->E;
             std::vector<double> out(E.size());
+            if (three) {
+                const double den = wb * (1.0 - lost) + wm * (1.0 - lostm) + wa;
+                for (size_t o = 0; o < E.size(); ++o) out[o] = -std::log((wb * E[o].pb + wm * E[o].pm + wa * E[o].pa) / den);
+                return out;
+            }
             const double den = wb * (1.0 - lost) + wa;
             for (size_t o = 0; o < E.size(); ++o) out[o] = -std::log((wb * E[o].pb + wa * E[o].pa) / den);
             return out;
@@ -1035,6 +1152,53 @@ private:
         return omega_objective(pb, pa, lost, y, alpha) <= omega_objective(pb, pa, lost, x, alpha) ? y : x;
     }
 
+    // Port of sapling.cn.grow.omega_objective3 (three SNV birth positions).
+    static double omega_objective3(const std::vector<std::array<double, 3>>& P, double lb, double lm, const std::array<double, 3>& om,
+                                   double alpha) {
+        const double den = om[0] * (1.0 - lb) + om[1] * (1.0 - lm) + om[2];
+        double f = 0.0;
+        for (const auto& p : P) f -= std::log((om[0] * p[0] + om[1] * p[1] + om[2] * p[2]) / den);
+        return f - alpha * (std::log(om[0]) + std::log(om[1]) + std::log(om[2]));
+    }
+
+    // Port of sapling.cn.grow.omega_step3 (minorize-maximize on the three SNV birth weights, kept only if F did not
+    // increase).
+    static std::array<double, 3> omega_step3(const std::vector<std::array<double, 3>>& P, double lb, double lm,
+                                             const std::array<double, 3>& om, double alpha, int steps = 100,
+                                             double tol = 1e-12, int bisect = 100) {
+        const double n = static_cast<double>(P.size());
+        const double g1[3] = {1.0 - lb, 1.0 - lm, 1.0};
+        std::array<double, 3> y = om;
+        for (int t = 0; t < steps; ++t) {
+            double R[3] = {0.0, 0.0, 0.0};
+            for (const auto& p : P) {
+                const double sm = y[0] * p[0] + y[1] * p[1] + y[2] * p[2];
+                for (int j = 0; j < 3; ++j) R[j] += y[j] * p[j] / sm;
+            }
+            const double den = y[0] * g1[0] + y[1] * g1[1] + y[2] * g1[2];
+            double g[3], a[3];
+            for (int j = 0; j < 3; ++j) { g[j] = n * g1[j] / den; a[j] = R[j] + alpha; }
+            const double A = a[0] + a[1] + a[2];
+            const double gmax = std::max(g[0], std::max(g[1], g[2])), gmin = std::min(g[0], std::min(g[1], g[2]));
+            double lo = std::max(A - gmax, -gmin), hi = A - gmin;
+            for (int b = 0; b < bisect; ++b) {
+                const double mid = 0.5 * (lo + hi);
+                const double f = a[0] / (mid + g[0]) + a[1] / (mid + g[1]) + a[2] / (mid + g[2]);
+                if (f > 1.0) lo = mid; else hi = mid;
+            }
+            const double lam = 0.5 * (lo + hi);
+            double z[3];
+            for (int j = 0; j < 3; ++j) z[j] = a[j] / (lam + g[j]);
+            const double sz = z[0] + z[1] + z[2];
+            std::array<double, 3> nxt{z[0] / sz, z[1] / sz, z[2] / sz};
+            double moved = 0.0;
+            for (int j = 0; j < 3; ++j) moved = std::max(moved, std::abs(nxt[j] - y[j]));
+            y = nxt;
+            if (moved <= tol) break;
+        }
+        return omega_objective3(P, lb, lm, y, alpha) <= omega_objective3(P, lb, lm, om, alpha) ? y : om;
+    }
+
     Result score_one(const Tree& tr, const std::vector<std::vector<double>>& u0, int rounds, int max_iterations,
                      const TreeState* init = nullptr, TreeState* out = nullptr, const std::vector<double>* kappa_in = nullptr,
                      bool want_M = true) const {
@@ -1058,6 +1222,7 @@ private:
                     st[s][v] = {2 * st[s][p].first, 2 * st[s][p].second};
                     if (st[s][v] != st[s][p]) event[v][s] = 1;
                 }
+                for (auto [s, x, y] : tr.cn[v]) st[s][v] = {x, y};  // an event on a doubling edge acts after it
                 continue;
             }
             for (int s = 0; s < S_; ++s) st[s][v] = st[s][p];
@@ -1074,7 +1239,11 @@ private:
                     auto table = table_of(st[s], ch, tr.parent, tr.dbl, w, event[w][s] != 0);
                     if (table->O.empty()) return Result{};  // infinite loss
                     Group g{&idx, c, s, event[w][s] != 0, std::move(table)};
-                    if (g.event) {
+                    if (g.event && is_dev(st[s], tr.parent, tr.dbl, w)) {  // three positions, 1/3 each
+                        g.three = true;
+                        g.wb = g.wm = g.wa = 1.0 / 3;
+                        std::tie(g.lost, g.lostm) = p_lost_dev(st[s], tr.parent, w);
+                    } else if (g.event) {
                         g.wb = g.wa = 0.5;  // uniform start
                         const int p = tr.parent[w];
                         for (int h = 0; h < 2; ++h)  // port of sapling.cn.tree.p_lost
@@ -1299,7 +1468,14 @@ private:
     double update_omega(std::vector<Group>& groups, const std::vector<int>& by_key) const {
         std::vector<double> nlp(n_, 0.0);
         for (Group& g : groups) {
-            if (g.event) {
+            if (g.three) {
+                std::vector<std::array<double, 3>> P;
+                for (int o : g.chosen) P.push_back({g.E()[o].pb, g.E()[o].pm, g.E()[o].pa});
+                const auto y = omega_step3(P, g.lost, g.lostm, {g.wb, g.wm, g.wa}, alpha_);
+                g.wb = y[0];
+                g.wm = y[1];
+                g.wa = y[2];
+            } else if (g.event) {
                 std::vector<double> pb, pa;
                 for (int o : g.chosen) {
                     pb.push_back(g.E()[o].pb);
@@ -1315,7 +1491,8 @@ private:
         double tot = 0.0;
         for (double x : nlp) tot += x;
         for (int j : by_key)
-            if (groups[j].event) tot -= alpha_ * (std::log(groups[j].wb) + std::log(groups[j].wa));
+            if (groups[j].three) tot -= alpha_ * (std::log(groups[j].wb) + std::log(groups[j].wm) + std::log(groups[j].wa));
+            else if (groups[j].event) tot -= alpha_ * (std::log(groups[j].wb) + std::log(groups[j].wa));
         return tot;
     }
 
@@ -1406,7 +1583,10 @@ private:
         change.assign(c.k, 0);
         for (size_t j = 1; j < c.order.size(); ++j) {
             const int v = c.order[j], p = tr.parent[v];
-            if (tr.dbl[v]) {
+            if (tr.dbl[v] && ev[v].first >= 0) {  // an event on a doubling edge acts after the doubling
+                st[v] = ev[v];
+                change[v] = 1;
+            } else if (tr.dbl[v]) {
                 st[v] = {2 * st[p].first, 2 * st[p].second};
                 change[v] = st[v] != st[p];
             } else if (ev[v].first >= 0) {
@@ -1424,8 +1604,9 @@ private:
         std::set<std::pair<State, int>> seen;
         for (int v = 1; v < c.k; ++v) {
             if (ev[v].first < 0) continue;
-            if (tr.dbl[v]) return false;
-            const State& a = st[tr.parent[v]];
+            if (tr.dbl[v] && !doubling_events_) return false;
+            const State& ap = st[tr.parent[v]];
+            const State a = tr.dbl[v] ? State{2 * ap.first, 2 * ap.second} : ap;  // the state the event acts on
             if ((a.first == 0 && ev[v].first > 0) || (a.second == 0 && ev[v].second > 0)) return false;
             if (a == ev[v]) return false;
             if (!recurrence_ && !seen.insert({ev[v], c.region[v]}).second) return false;
@@ -1436,7 +1617,7 @@ private:
     // L_s of the events ev of segment s at fixed u (see segment_losses); +inf if a group has no option
     double seg_loss(const Tree& tr, const SegTree& c, int s, const std::vector<State>& ev, const std::vector<std::vector<double>>& u,
                     int rounds, const std::vector<std::vector<int>>* Mg = nullptr,
-                    const std::map<std::pair<int, int>, double>* om = nullptr) const {
+                    const Omega* om = nullptr) const {
         const int k = c.k;
         std::vector<State> st;
         std::vector<char> change;
@@ -1484,7 +1665,7 @@ private:
     double group_loss(const Tree& tr, const SegTree& c, const std::vector<State>& st, const std::vector<char>& change, int w,
                       int cl, int s, const std::vector<std::vector<double>>& u, int rounds,
                       const std::vector<std::vector<int>>* Mg = nullptr,
-                      const std::map<std::pair<int, int>, double>* om = nullptr) const {
+                      const Omega* om = nullptr) const {
         const int k = c.k;
         const auto& idx = groups_[cl][s];
         const auto tab = table_of(st, c.ch, tr.parent, tr.dbl, w, change[w] != 0);
@@ -1492,8 +1673,12 @@ private:
         const auto& O = tab->O;
         const auto& E = tab->E;
         const bool event = change[w] != 0;
-        double lost = 0.0, wb = 0.0, wa = 1.0;
-        if (event) {
+        const bool three = event && is_dev(st, tr.parent, tr.dbl, w);
+        double lost = 0.0, wb = 0.0, wa = 1.0, lostm = 0.0, wm = 0.0;
+        if (three) {
+            wb = wm = wa = 1.0 / 3;
+            std::tie(lost, lostm) = p_lost_dev(st, tr.parent, w);
+        } else if (event) {
             wb = wa = 0.5;
             const int p = tr.parent[w];
             for (int h = 0; h < 2; ++h)
@@ -1502,6 +1687,11 @@ private:
         }
         auto nlp_of = [&]() {
             std::vector<double> out(E.size());
+            if (three) {
+                const double den = wb * (1.0 - lost) + wm * (1.0 - lostm) + wa;
+                for (size_t o = 0; o < E.size(); ++o) out[o] = -std::log((wb * E[o].pb + wm * E[o].pm + wa * E[o].pa) / den);
+                return out;
+            }
             const double den = wb * (1.0 - lost) + wa;
             for (size_t o = 0; o < E.size(); ++o) out[o] = -std::log((wb * E[o].pb + wa * E[o].pa) / den);
             return out;
@@ -1546,8 +1736,15 @@ private:
             if (prior_ && event) {
                 auto it = om->find({cl, s});
                 if (it == om->end()) throw std::invalid_argument("omega: missing group (" + std::to_string(cl) + ", " + std::to_string(s) + ")");
-                wb = it->second;
-                wa = 1.0 - it->second;
+                if (three) {
+                    if (it->second.size() != 3) throw std::invalid_argument("omega: a group with three SNV birth positions needs (before, mid, after)");
+                    wb = it->second[0];
+                    wm = it->second[1];
+                    wa = it->second[2];
+                } else {
+                    wb = it->second.at(0);
+                    wa = 1.0 - it->second.at(0);
+                }
             }
         } else {
             std::vector<int> prev;
@@ -1565,7 +1762,14 @@ private:
                     chosen[j] = best;
                 }
                 if (round > 0 && chosen == prev) break;
-                if (prior_ && event) {
+                if (prior_ && three) {
+                    std::vector<std::array<double, 3>> P;
+                    for (int o : chosen) P.push_back({E[o].pb, E[o].pm, E[o].pa});
+                    const auto y = omega_step3(P, lost, lostm, {wb, wm, wa}, alpha_);
+                    wb = y[0];
+                    wm = y[1];
+                    wa = y[2];
+                } else if (prior_ && event) {
                     std::vector<double> pb, pa;
                     for (int o : chosen) {
                         pb.push_back(E[o].pb);
@@ -1593,7 +1797,8 @@ private:
             }
             if (prior_) L += nlp[o];
         }
-        if (prior_ && event) L -= alpha_ * (std::log(wb) + std::log(wa));
+        if (prior_ && three) L -= alpha_ * (std::log(wb) + std::log(wm) + std::log(wa));
+        else if (prior_ && event) L -= alpha_ * (std::log(wb) + std::log(wa));
         return L;
     }
 
@@ -1602,7 +1807,7 @@ private:
     double cluster_loss(const Tree& tr, const SegTree& c, const std::vector<std::vector<State>>& st,
                         const std::vector<std::vector<char>>& change, int cl, int w, const std::vector<std::vector<double>>& u,
                         int rounds, const std::vector<std::vector<int>>* Mg = nullptr,
-                        const std::map<std::pair<int, int>, double>* om = nullptr) const {
+                        const Omega* om = nullptr) const {
         double L = 0.0;
         for (int s = 0; s < S_; ++s) {
             if (groups_[cl][s].empty()) continue;
@@ -1625,7 +1830,8 @@ private:
         r.ev = seg_config(tr, s);
         std::vector<int> others(c.k);  // events of the clone that stay whatever happens on s
         for (int v = 0; v < c.k; ++v)
-            others[v] = static_cast<int>(tr.clusters[v].size()) + static_cast<int>(tr.cn[v].size()) - (r.ev[v].first >= 0 ? 1 : 0);
+            others[v] = static_cast<int>(tr.clusters[v].size()) + static_cast<int>(tr.cn[v].size()) - (r.ev[v].first >= 0 ? 1 : 0) +
+                        (tr.dbl[v] ? 1 : 0);
         r.base = r.best = seg_loss(tr, c, s, r.ev, u, rounds);
         std::vector<State> st, best_ev;
         std::vector<char> change;
@@ -1651,7 +1857,7 @@ private:
                     cand[v] = {-1, -1};
                     consider(cand);                                   // drop
                     for (int w = 1; w < c.k; ++w) {                   // move to another clone
-                        if (w == v || tr.dbl[w] || r.ev[w].first >= 0) continue;
+                        if (w == v || (tr.dbl[w] && !doubling_events_) || r.ev[w].first >= 0) continue;
                         cand[w] = b;
                         consider(cand);
                         cand[w] = {-1, -1};
@@ -1666,7 +1872,7 @@ private:
             }
             for (auto [x, y] : adds)                                  // add a state
                 for (int w = 1; w < c.k; ++w) {
-                    if (tr.dbl[w] || r.ev[w].first >= 0) continue;
+                    if ((tr.dbl[w] && !doubling_events_) || r.ev[w].first >= 0) continue;
                     cand[w] = {x, y};
                     consider(cand);
                     cand[w] = {-1, -1};
@@ -1717,7 +1923,8 @@ private:
         r.ev = seg_config(tr, s);
         std::vector<int> others(k);  // events of the clone that stay whatever happens on s
         for (int v = 0; v < k; ++v)
-            others[v] = static_cast<int>(tr.clusters[v].size()) + static_cast<int>(tr.cn[v].size()) - (r.ev[v].first >= 0 ? 1 : 0);
+            others[v] = static_cast<int>(tr.clusters[v].size()) + static_cast<int>(tr.cn[v].size()) - (r.ev[v].first >= 0 ? 1 : 0) +
+                        (tr.dbl[v] ? 1 : 0);
         auto removable = [&](int v) { return allow_empty || others[v] > 0; };
         std::vector<int> depth(k, 0);
         for (size_t j = 1; j < c.order.size(); ++j) depth[c.order[j]] = depth[tr.parent[c.order[j]]] + 1;
@@ -1755,7 +1962,7 @@ private:
                 if (removable(v)) {
                     cand[v] = {-1, -1};
                     for (int w = 1; w < k; ++w) {
-                        if (w == v || tr.dbl[w] || r.ev[w].first >= 0) continue;
+                        if (w == v || (tr.dbl[w] && !doubling_events_) || r.ev[w].first >= 0) continue;
                         cand[w] = b;
                         consider();
                         cand[w] = {-1, -1};
@@ -1787,7 +1994,7 @@ private:
             std::vector<Par> par;
             for (const State& b : B)
                 for (int w = 1; w < k; ++w) {
-                    if (tr.dbl[w] || cur[w].first >= 0) continue;
+                    if ((tr.dbl[w] && !doubling_events_) || cur[w].first >= 0) continue;
                     cand[w] = b;
                     if (valid(cand)) {
                         if (present.count(b)) {
@@ -1839,7 +2046,7 @@ private:
                 for (int v2 = v1 + 1; v2 < k; ++v2) {
                     if (cur[v2] != cur[v1] || !removable(v2)) continue;
                     const int w = lca(v1, v2);
-                    if (w == 0 || w == v1 || w == v2 || tr.dbl[w] || cur[w].first >= 0) continue;
+                    if (w == 0 || w == v1 || w == v2 || (tr.dbl[w] && !doubling_events_) || cur[w].first >= 0) continue;
                     cand[v1] = cand[v2] = {-1, -1};
                     cand[w] = cur[v1];
                     consider(1);
@@ -1929,6 +2136,10 @@ PYBIND11_MODULE(_core, m) {
         .def("set_recurrence", &Scorer::set_recurrence, py::arg("on"),
              "on: a copy-number state may be set by several events of one segment (validity of the segment moves)")
         .def("recurrence", &Scorer::recurrence)
+        .def("set_doubling_events", &Scorer::set_doubling_events, py::arg("on"),
+             "on: copy-number events may lie on a doubling edge, after the doubling (validity and placement of the\n"
+             "segment and budget moves)")
+        .def("doubling_events", &Scorer::doubling_events)
         .def("segment_budget_pass", &Scorer::segment_budget_pass, py::arg("tree"), py::arg("u"), py::arg("add_states"),
              py::arg("rounds") = 3, py::arg("max_moves") = 1000, py::arg("m") = 3, py::arg("allow_empty") = false,
              py::arg("add_seq") = 3, py::arg("rm_seq") = 3, py::arg("wide_states") = false,
