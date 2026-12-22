@@ -38,7 +38,7 @@ def test_python_row_loss_equals_fastppm():
                     d = float(rng.integers(0, 400))
                     v = float(rng.integers(0, d + 1))
                     a = float(bb_row_loss(x, v, d, s, nu))
-                    b = fastppm._snv_row_loss(x, v, d, s, nu, nu, 0)
+                    b = fastppm._snv_row_loss(x, v, d, s, nu, nu, 0, True)  # vaf_cap (bb_row_loss default)
                     if not np.isfinite(b):
                         assert not np.isfinite(a)
                         continue
@@ -183,7 +183,7 @@ def test_choice_of_mutated_copy_numbers_equals_brute_force(nu):
                         q = float(o @ u[p]) / chat[p, s]
                         if nu <= 0:
                             q = float(_clip(q))
-                        x += fastppm._snv_row_loss(q, float(bulk.v[i, p]), float(bulk.d[i, p]), float(prec[p]), nu, nu, 0)
+                        x += fastppm._snv_row_loss(q, float(bulk.v[i, p]), float(bulk.d[i, p]), float(prec[p]), nu, nu, 0, True)
                     tot.append(x)
                 tot = np.asarray(tot) + nlp
                 best.append(int(np.argmin(tot)))
@@ -198,7 +198,7 @@ def test_choice_of_mutated_copy_numbers_equals_brute_force(nu):
                 o = g["O"][brute[key][j]]
                 for p in range(bulk.num_samples):
                     q = float(o @ u[p]) / chat[p, s]
-                    L_snv += fastppm._snv_row_loss(q, float(bulk.v[i, p]), float(bulk.d[i, p]), float(prec[p]), nu, nu, 0)
+                    L_snv += fastppm._snv_row_loss(q, float(bulk.v[i, p]), float(bulk.d[i, p]), float(prec[p]), nu, nu, 0, True)
         want = L_snv + _prior_term(bulk, options, brute, om1, 1.0)
         got = sc.segment_losses(_encode(t), u, 1, None, None).sum() - sc.frac_losses(_encode(t), u).sum()
         if np.isfinite(want):

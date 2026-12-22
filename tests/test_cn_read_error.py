@@ -51,7 +51,7 @@ def test_row_loss_is_fastppms():
     A, B = read_counts_loss(q, NU)
     for v, d in ((0, 10), (3, 10), (10, 10), (7, 31)):
         for j, x in enumerate(q.tolist()):
-            ref = fastppm._snv_row_loss(x, v, d, math.inf, NU, NU, 0)
+            ref = fastppm._snv_row_loss(x, v, d, math.inf, NU, NU, 0, True)  # vaf_cap (read_counts_loss default)
             assert math.isclose(v * A[j] + (d - v) * B[j], ref, rel_tol=1e-14, abs_tol=1e-12), (v, d, x)
 
 
@@ -75,6 +75,33 @@ def test_vaf_one_with_reference_reads_is_finite():
     assert r1["loss"] == pytest.approx(-5 * math.log(1 - NU) - 5 * math.log(NU), rel=1e-9)
 
 
+def test_vaf_cap_holds_the_variant_term_above_one():
+    """vaf_cap: v log t of a VAF q > 1 counts as at t = 1 - nu, the reference term is unchanged and so is every row with
+    q <= 1. A tree with two mutated copies where one is measured (q = 2) then gains nothing over VAF 1, in the core as in
+    Python; without the cap its loss is negative."""
+    pytest.importorskip("fastppm")
+    from sapling.cn.data import Bulk
+    from sapling.cn.grow import _encode, make_scorer, read_counts_loss, score
+    from sapling.cn.tree import Tree
+    q = np.array([0.0, 0.4, 1.0, 1.5, 2.0])
+    (A1, B1), (A0, B0) = read_counts_loss(q, NU), read_counts_loss(q, NU, vaf_cap=False)
+    assert np.array_equal(B1, B0) and np.array_equal(A1[:3], A0[:3])
+    assert A1[3] == A1[4] == A1[2] == pytest.approx(-math.log(1 - NU)) and A0[4] < A0[3] < 0
+    v = 50
+    bulk = Bulk(v=np.array([[v]]), d=np.array([[v]]), seg=np.zeros(1, int), mu=[[{(1, 0): 1.0}]], snv_ids=np.arange(1),
+                segment_ids=np.array([0]), cluster=np.zeros(1, int))
+    t = Tree([-1, 0, 1], [set(), {0}, set()], [{}, {0: (1, 0)}, {}], [None, None, 0])  # (2, 0) in the doubled clone
+    u = np.array([[0.0, 0.0, 1.0]])
+    M = np.array([[0, 1, 2]])
+    got = {}
+    for cap in (True, False):
+        got[cap] = score(bulk, t, u, M=M, prior="none", error_rate=NU, vaf_cap=cap)["loss"]
+        r = score(bulk, t, u, prior="none", error_rate=NU, vaf_cap=cap)
+        L = make_scorer(bulk, threads=1, prior="none", error_rate=NU, vaf_cap=cap).score([_encode(t)], [u], 3, 100000)[0]
+        assert L[0] == r["loss"]
+    assert got[True] >= -v * math.log(1 - NU) - 1e-6 and got[False] < 0
+
+
 def test_screens_finite_from_vaf_one():
     """The core's screens of a tree started at VAF 1, with an SNV whose reads pull the VAF above 1 next to one
     with reference reads: finite at every iteration limit with nu > 0, and the Python reference agrees."""
@@ -95,7 +122,7 @@ def test_screens_finite_from_vaf_one():
 @pytest.mark.parametrize("prior", ["copy", "none"])
 def test_python_cpp_agree_read_error(prior, merge):
     """With nu > 0 the Python reference (grow.score) and the C++ core agree bit for bit (multiplicities, loss,
-    lower bound), with and without merged rows; and nu changes the result."""
+    lower bound; a tree with an SNV whose best options tie: to 1e-9), with and without merged rows; and nu changes the result."""
     from sapling.cn.grow import _encode, make_scorer, score
     bulk, trees, u0 = _setup(10, seed=7)
     scorer = make_scorer(bulk, threads=2, prior=prior, merge_rows=merge, error_rate=NU)
@@ -103,14 +130,24 @@ def test_python_cpp_agree_read_error(prior, merge):
     base = make_scorer(bulk, threads=2, prior=prior, merge_rows=merge).score([_encode(t) for t in trees], u0, 3, 100000)[0]
     assert np.isfinite(loss).sum() >= 5
     assert not np.array_equal(loss, base)
+    ties = 0
     for j, t in enumerate(trees):
         r = score(bulk, t, u0[j], prior=prior, merge_rows=merge, error_rate=NU)
         if not np.isfinite(r["loss"]):
             assert not np.isfinite(loss[j])
             continue
-        assert np.array_equal(r["M"], Ms[j]), j
+        if not np.array_equal(r["M"], Ms[j]):
+            # only where the two options tie: they differ on clones without usage, so that the SNV's VAFs are equal and
+            # the choice is made by the rounding of the sums; both solves then have the same optimum
+            for i in np.flatnonzero((r["M"] != np.asarray(Ms[j])).any(axis=1)):
+                dy = us[j] @ (np.asarray(r["M"][i], dtype=float) - np.asarray(Ms[j][i], dtype=float))
+                assert np.abs(dy).max() < 1e-9, (j, i)
+            assert r["loss"] == pytest.approx(loss[j], rel=1e-9), j
+            ties += 1
+            continue
         assert r["loss"] == loss[j], (j, r["loss"], loss[j])
         assert r["lower"] == lower[j], (j, r["lower"], lower[j])
+    assert ties <= 1
 
 
 def test_nu_zero_is_the_binomial():

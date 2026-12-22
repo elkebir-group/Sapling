@@ -15,6 +15,10 @@
 //      y / hat c_s, clipped to [1e-12, 1 - 1e-12] (nu = 0), or the read-error loss (nu > 0): a read shows the variant
 //      with probability t = nu + (1 - 2 nu) y / hat c_s, and -log is continued below tau = nu by its tangent, so the
 //      loss is finite at every y (CopyNumberADMM::snv_row_loss; the solves get Instance::error_rate = {nu}).
+//      vaf_cap (default true, nu > 0 only): the variant-read term is held at its value at t = 1 - nu above it
+//      (-log min(t, 1 - nu), i.e. the VAF clipped at 1 in the variant term; B_v(min(t, 1 - nu)) for the beta-binomial
+//      loss), in the choice and in the solves (Instance::vaf_cap); a row without reference reads then gains nothing
+//      from a VAF above 1. With nu = 0 the loss is the binomial one on [0, 1] and the cap does nothing.
 //      With a finite precision zeta_p (set_precision) the row loss in sample p is the beta-binomial loss of fastppm-CN
 //      (Instance::precision {zeta_p}; each lnGamma bracket continued below tau = nu by its tangent), evaluated per SNV
 //      (not linear in the reads), and merge_rows is off.
@@ -375,10 +379,10 @@ public:
            std::vector<std::vector<double>> weight,
            double kappa, double eps, int threads, int cap, const std::string& prior, double alpha,
            bool merge_rows, bool warm_state, bool merge_clip, double error_rate, const std::string& cn_loss,
-           py::object copy_numbers)
+           py::object copy_numbers, bool vaf_cap)
         : calls_(std::move(calls)), chat_(std::move(chat)), weight_(std::move(weight)),
           kappa_(kappa), eps_(eps), threads_(std::max(1, threads)), cap_(cap), prior_(prior == "copy"), alpha_(alpha),
-          merge_rows_(merge_rows), warm_state_(warm_state), merge_clip_(merge_clip), nu_(error_rate) {
+          merge_rows_(merge_rows), warm_state_(warm_state), merge_clip_(merge_clip), nu_(error_rate), vcap_(vaf_cap) {
         if (prior != "copy" && prior != "none") throw std::invalid_argument("prior must be 'copy' or 'none'");
         if (!(nu_ >= 0.0 && nu_ < 0.5)) throw std::invalid_argument("error_rate must be in [0, 1/2)");
         n_ = seg.size();
@@ -1040,6 +1044,9 @@ private:
     double alpha_;
     bool merge_rows_, warm_state_, merge_clip_;
     double nu_;                                               // read-error rate (0: the binomial loss)
+    bool vcap_;                                               // vaf_cap: the variant term held above t = 1 - nu
+    // the variant term's argument t = nu + (1 - 2 nu) x, held at 1 - nu with the cap (nu > 0)
+    double t_var(double t) const { return vcap_ ? std::min(t, 1.0 - nu_) : t; }
     // beta-binomial precision zeta_p of the SNV rows of every sample (set_precision; empty: +inf everywhere, the binomial
     // or read-error loss, bit-identical). bb_: some sample has a finite precision (<= kMaxPrecision).
     std::vector<double> prec_;
@@ -1049,7 +1056,7 @@ private:
     // CopyNumberADMM::snv_row_loss with error rate nu and tangent point tau = nu (the solves' Instance::error_rate {nu},
     // error_threshold empty); with nu = 0, tau = 0 and +inf outside [0, 1]
     double bb_row(double x, double v, double d, int p) const {
-        return CopyNumberADMM::snv_row_loss(x, v, d, prec_[p], nu_, nu_, 0);
+        return CopyNumberADMM::snv_row_loss(x, v, d, prec_[p], nu_, nu_, 0, vcap_);
     }
     bool recurrence_ = false;
     bool doubling_events_ = false;                            // copy-number events allowed on a doubling edge                                 // a state may be set by several events of a segment
@@ -1548,7 +1555,7 @@ private:
                         for (int v = 0; v < k; ++v) y += gO[o][v] * r.u[p][v];
                         if (nu_ > 0.0) {
                             const double q = y / chat_[p][g.s], a = 1.0 - 2.0 * nu_;
-                            logp[o * P_ + p] = nlog_ext(nu_ + a * q, nu_);
+                            logp[o * P_ + p] = nlog_ext(t_var(nu_ + a * q), nu_);
                             log1mp[o * P_ + p] = nlog_ext(nu_ + a * (1.0 - q), nu_);
                             continue;
                         }
@@ -1658,6 +1665,7 @@ private:
                 in.segment = seg_;
             }
             if (nu_ > 0.0) in.error_rate = {nu_};  // tangent point tau = nu (Instance::error_threshold empty)
+            in.vaf_cap = vcap_;
             for (int p = 0; p < P_; ++p) {
                 if (bb_) in.precision = {prec_[p]};  // +inf (or above kMaxPrecision): that sample's rows stay binomial
                 if (merge) {
@@ -2013,7 +2021,7 @@ private:
                 q[o * P_ + p] = x;
                 if (nu_ > 0.0) {
                     const double a = 1.0 - 2.0 * nu_;
-                    A[o * P_ + p] = nlog_ext(nu_ + a * x, nu_);
+                    A[o * P_ + p] = nlog_ext(t_var(nu_ + a * x), nu_);
                     B[o * P_ + p] = nlog_ext(nu_ + a * (1.0 - x), nu_);
                 } else {
                     const double xc = std::min(std::max(x, 1e-12), 1.0 - 1e-12);
@@ -2499,17 +2507,20 @@ PYBIND11_MODULE(_core, m) {
                       py::array_t<double, py::array::c_style | py::array::forcecast>, py::array_t<int, py::array::c_style | py::array::forcecast>,
                       std::vector<std::vector<std::vector<Call>>>, std::vector<std::vector<double>>, std::vector<std::vector<double>>,
                       double, double, int, int, const std::string&, double, bool, bool, bool, double, const std::string&,
-                      py::object>(),
+                      py::object, bool>(),
              py::arg("segment"), py::arg("variant"), py::arg("total"), py::arg("cluster"), py::arg("calls"),
              py::arg("mean_copy_number"), py::arg("segment_weight"), py::arg("kappa") = -1.0, py::arg("eps") = 1.0,
              py::arg("threads") = 8, py::arg("cap") = 256, py::arg("prior") = "copy", py::arg("alpha") = 1.0,
              py::arg("merge_rows") = false, py::arg("warm_state") = false, py::arg("merge_clip") = true,
              py::arg("error_rate") = 0.0, py::arg("cn_loss") = "fractions", py::arg("copy_numbers") = py::none(),
+             py::arg("vaf_cap") = true,
              "merge_rows: one fastppm-CN row per (segment, chosen multiplicities), reads summed. warm_state: every solve\n"
              "after a tree's first starts from the ADMM state of its previous solve (and score_ex keeps states).\n"
              "merge_clip: with merge_rows, the warm start clips each row's VAF at the resolution of one SNV's reads.\n"
              "error_rate: nu in [0, 1/2), the read-error rate of every SNV row (0: the binomial loss); the multiplicity\n"
              "choice and the solves use the same row loss.\n"
+             "vaf_cap (True): hold the variant-read term above t = 1 - nu (the VAF clipped at 1 in that term), in the choice\n"
+             "and the solves (fastppm-CN Instance::vaf_cap); no effect with error_rate 0.\n"
              "cn_loss: 'fractions' (the squared error on the state fractions, the calls) or 'gaussian': sum over (s, p) of\n"
              "1/2 r_sp^T V_sp^-1 r_sp, r_sp the observed minus the predicted mean copy numbers (a, b) of s in p; then\n"
              "copy_numbers is (samples x segments x 5) of (chat_a, chat_b, var_a, var_b, cov_ab), the VAF denominator of\n"
