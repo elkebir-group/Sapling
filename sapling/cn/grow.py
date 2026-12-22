@@ -168,6 +168,12 @@ def _effective_of(bulk, precision, precision_mode="exact"):
     return effective_counts(bulk, prec), None
 
 
+def resolve_prior(prior, budget):
+    """The prior of a command-line run: `prior` if given, else "transition", or "copy" with a budget (which bounds the
+    number of events itself, and which "transition" does not take)."""
+    return prior if prior is not None else "transition" if budget is None else "copy"
+
+
 def resolve_error_rate(value, instance):
     """nu from --read-error: a number in [0, 1/2), or 'auto' (the instance's noise.json, key error_rate, else 0)."""
     if value == "auto":
@@ -2364,9 +2370,11 @@ def main():
     ap.add_argument("--kappa", type=float, default=-1.0)
     ap.add_argument("--eps", type=float, default=1.0)
     ap.add_argument("--screen", type=int, default=3)
-    ap.add_argument("--prior", choices=["none", "copy", "transition"], default="copy",
-                    help="prior on mutated copy numbers in the choice of multiplicities (none: best fit alone); transition: "
-                         "copy, and -log P of the transition matrix on states and doublings (no budget; hard EM)")
+    ap.add_argument("--prior", choices=["none", "copy", "transition"], default=None,
+                    help="transition (default without --budget): the prior on mutated copy numbers in the choice of "
+                         "multiplicities, and -log P of the transition matrix on states and doublings (no budget; hard EM); "
+                         "copy (default with --budget): the prior on mutated copy numbers alone, so without a budget "
+                         "copy-number events cost nothing; none: best fit alone")
     ap.add_argument("--transition-params", type=str, default=None,
                     help="with --prior transition: JSON file of the start parameters {gamma_plus, gamma_minus, xi, gamma_d} "
                          "(default: the count estimates on the start tree)")
@@ -2478,6 +2486,7 @@ def main():
                          "mean copy numbers of copy_numbers.tsv (gaussian)")
     ap.add_argument("--json", type=str)
     a = ap.parse_args()
+    a.prior = resolve_prior(a.prior, a.budget)
     nu = resolve_error_rate(a.read_error, a.instance)
 
     bulk = load_bulk(a.instance)
@@ -2525,6 +2534,8 @@ def main():
     beam = srch.grow(k)
     tree, u, loss, lower = beam[0]
     t_grow = time.time() - t0
+    if srch.tprior:  # growth re-estimated the transition parameters: the true tree under those of the final trees
+        gt_fit = srch.scorer.score([_encode(tt)], [np.asarray(truth["u"], dtype=float)], srch.rounds, 100000)[0][0]
     def agree(t):  # ancestor relations need one edge per event (not defined for a tree with a recurrent event)
         return agreement(t, tt, events) if not t.has_recurrence() else dict(all=float("nan"), cc=float("nan"),
                                                                           ss=float("nan"), cs=float("nan"))
@@ -2594,7 +2605,8 @@ def main():
                  f"below the lower bound, {fs['filtered_chosen']} chosen, best screen rank of a filtered move "
                  f"{fs['best_filtered_rank']}" if a.move_filter == "shadow" else ""))
     if a.json:
-        json.dump(dict(instance=a.instance, clones=k, prior=a.prior, gt_loss=gt["loss"], gt_loss_refit=gt_fit, loss_grown=beam[0][2], loss=loss,
+        json.dump(dict(instance=a.instance, clones=k, prior=a.prior,
+                       transition_params=srch.tparams.as_dict() if srch.tprior else None, gt_loss=gt["loss"], gt_loss_refit=gt_fit, loss_grown=beam[0][2], loss=loss,
                        agree_grown=grown, agree=final, solves=srch.solves, time_grow=t_grow, time=dt, moves=moves,
                        polish_reuse=a.polish_reuse, reuse_top=a.reuse_top, reuse_scope=a.reuse_scope, polish_merge=a.polish_merge,
                        polish_growth=a.polish_growth, final_polish=a.final_polish, beam_refill=a.beam_refill,

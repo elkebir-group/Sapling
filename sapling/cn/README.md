@@ -65,7 +65,7 @@ python -m sapling.cn.viz run <instance> out.json out/found
 | `--workers` | threads of the scoring core (default 8) |
 | `--screen` | the best `screen` × beam candidates of a step are scored fully (default 3) |
 | `--kappa`, `--eps` | penalty scale and duality-gap tolerance of fastppm-CN (default: kappa computed from each instance, and a gap of 1) |
-| `--prior` | `copy` (default): multiplicities by MAP with the prior on mutated copy numbers; `none`: best fit alone (the earlier behavior) |
+| `--prior` | `transition` (default without `--budget`): multiplicities by MAP with the prior on mutated copy numbers, and −log P of the copy-number changes and doublings of the tree under a transition matrix whose parameters are re-estimated at every growth step (`transition.py`; no budget); `copy` (default with `--budget`): the prior on mutated copy numbers alone, under which copy-number events cost nothing unless a budget limits them; `none`: best fit alone |
 | `--polish-reuse` | `on` (default): polishing keeps the screened loss of every move across sweeps and re-screens only part of them (see Search); `off`: every sweep screens every move (the earlier behavior) |
 | `--reuse-scope` | with reuse: re-screen the moves that involve a clone the last move changed (`direct`, default) or also any ancestor of one (`ancestors`) |
 | `--reuse-top` | with reuse: also re-screen the best `reuse-top` × screen × 5 of the other moves by their kept loss (default 3) |
@@ -137,7 +137,7 @@ w_{p,s} is the total read depth of the SNVs on segment s in sample p.
 The denominator of each VAF is the mean copy number from the calls, as in fastppm-CN.
 
 Given the usages, every SNV takes the allowed multiplicities that fit its reads in all samples best.
-With `--prior copy` (the default) "best" is the MAP: the binomial negative log-likelihood minus the log prior of the multiplicity vector.
+With `--prior transition` (the default) or `copy` "best" is the MAP: the binomial negative log-likelihood minus the log prior of the multiplicity vector.
 The prior is that of decifer2's `docs/methods/prior-on-mutated-copy-numbers.md`: the hit allele with probability its copies over all copies, then a hypergeometric draw at every loss below and a Pólya urn at every gain.
 An SNV on an edge that changes its segment has two SNV birth positions, before the change (born in the parent's state, the change acts on it) and after it (m = 1 at the clone), and the prior of a vector is `ω_before P(vector | before) + ω_after P(vector | after)` (`tree.snv_option_table`), divided by `ω_before (1 − P(lost | before)) + ω_after`: an observed SNV is present, and an SNV born before the change can lose every mutated copy at the clone (`tree.p_lost`).
 The SNV birth weights ω of every (cluster, segment) with a change on its edge start uniform and, after every choice of multiplicities, take a step that lowers `−Σ_i log prior(M_i) − α Σ log ω` (α = 1) given the choice: minorize-maximize iterations on ω_before, with the responsibilities of the two positions and a tangent of the log normalizer (`grow.omega_step`).

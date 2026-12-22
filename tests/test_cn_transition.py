@@ -303,3 +303,11 @@ def test_search_with_the_transition_prior():
     assert d["objective"] == pytest.approx(d["L_SNV"] + d["L_s"] + d["nlp"])
     assert any("(transition)" in x for x in logs) and any(x.lstrip().startswith("EM") for x in logs)
     assert p0 is not srch.tparams
+
+
+def test_command_line_prior():
+    from sapling.cn.grow import resolve_prior
+    assert resolve_prior(None, None) == "transition"
+    assert resolve_prior(None, 40) == "copy"                      # transition takes no budget
+    for p in ("none", "copy", "transition"):
+        assert resolve_prior(p, None) == p and resolve_prior(p, 40) == p
