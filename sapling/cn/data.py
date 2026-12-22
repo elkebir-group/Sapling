@@ -3,8 +3,16 @@
 `load_bulk` reads the input: snvs.tsv (snv, sample, segment, variant, total), cn.tsv
 (segment, sample, x, y, fraction), and optionally clusters.tsv (snv, cluster), as written
 by clonesim's generatebulk. The SNVs of a cluster are introduced on the same edge.
+`load_bulk` also reads the optional copy_numbers.tsv (segment, sample, chat_a, chat_b, var_a, var_b, cov_ab, n_bins,
+n_eff; written by scripts/hg008_copy_numbers.py; `copy_numbers=` names another file of the same columns, e.g.
+copy_numbers_tau.tsv, whose variances carry the per-sample term tau_p^2 of `--tau median`): the observed mean copy numbers (hat c^a_sp, hat c^b_sp) of segment s in
+sample p and their 2 x 2 covariance V_sp, the data of the Gaussian copy-number loss (grow.score, cn_loss "gaussian"),
+and the optional mirrored_states.tsv (segment, x, y, samples): mirrored states (b, a) of C_s that join the candidate
+states of segment s in the Gaussian mode only (Bulk.cn_states).
 `load_noise` reads the optional noise.json of an instance (key error_rate: the read-error rate
 nu of the SNV reads, measured beforehand, e.g. by scripts/hg008_noise.py).
+`effective_counts` scales the reads of every SNV row by k_ip = 1 / (1 + (d_ip - 1) / (zeta_p + 1)) (the
+beta-binomial's variance in a loss linear in the reads; grow.py precision_mode "effective").
 `load_truth` reads the true tree of a clonesim instance (tree.tsv, node.tsv,
 proportions.tsv), for evaluation only.
 `load_clonesim` is the input of the single-sample prototype (run.py, search.py), which
@@ -67,6 +75,19 @@ class Bulk:
     snv_ids: np.ndarray  # (n,) SNV ids of the input
     segment_ids: np.ndarray  # (S,) segment ids of the input
     cluster: np.ndarray = None  # (n,) cluster index of each SNV, in 0..C-1 (None without clusters.tsv)
+    # (P, S, 5): (hat c^a_sp, hat c^b_sp, var_a, var_b, cov_ab) of copy_numbers.tsv (None without it)
+    copy_numbers: np.ndarray = None
+    # mirrored[s]: states (b, a) that join the candidate states of s with cn_loss "gaussian" (mirrored_states.tsv)
+    mirrored: list = None
+    # (P, S) VAF denominators hat c_sp set from a tree (Search chat "tree"; tree_chat in grow.py); None: from the data
+    vaf_denominator: np.ndarray = None
+    # (P,) beta-binomial precision zeta_p of the SNV rows (None: +inf, the binomial or read-error loss); the default of
+    # grow.solve / choose_multiplicities / score / make_scorer / Search when their `precision` is None
+    precision: np.ndarray = None
+    # (n, P) k_ip of effective_counts (v and d are then k v, k d, real-valued); None: the reads as read
+    count_scale: np.ndarray = None
+    # (P,) the zeta_p that effective_counts used (record only; the losses see binomial / read-error rows on k v, k d)
+    effective_precision: np.ndarray = None
 
     def __post_init__(self):
         S = len(self.segment_ids)
@@ -81,6 +102,33 @@ class Bulk:
     def num_samples(self):
         return self.v.shape[1]
 
+    def chat_of(self, cn_loss="fractions"):
+        """(P, S) VAF denominators hat c_sp: from the calls mu (cn_loss "fractions"; self.chat) or hat c^a_sp + hat c^b_sp
+        (cn_loss "gaussian"; vaf_denominator instead when it is set)."""
+        if cn_loss == "fractions":
+            return self.chat
+        if cn_loss != "gaussian":
+            raise ValueError(f"cn_loss must be 'fractions' or 'gaussian', not {cn_loss!r}")
+        if self.copy_numbers is None:
+            raise ValueError("cn_loss 'gaussian' needs copy_numbers (copy_numbers.tsv)")
+        if self.vaf_denominator is not None:  # from the tree (chat "tree"); L_s keeps the observed pair
+            return self.vaf_denominator
+        return self.copy_numbers[:, :, 0] + self.copy_numbers[:, :, 1]
+
+    def cn_states(self, s, cn_loss="fractions", min_mu=1e-9):
+        """The copy-number states of segment s that need an event (the search's candidates): cn_events(s), and with
+        cn_loss "gaussian" also the mirrored states of s (mirrored_states.tsv)."""
+        out = self.cn_events(s, min_mu)
+        if cn_loss == "gaussian" and self.mirrored is not None:
+            out = sorted(set(out) | {b for b in self.mirrored[s] if b != NORMAL})
+        return out
+
+    def cn_precision(self):
+        """(P, S, 2, 2) V_sp^-1 of copy_numbers."""
+        x = self.copy_numbers
+        V = np.stack([np.stack([x[..., 2], x[..., 4]], -1), np.stack([x[..., 4], x[..., 3]], -1)], -2)
+        return np.linalg.inv(V)
+
     @property
     def num_segments(self):
         return len(self.segment_ids)
@@ -90,8 +138,34 @@ class Bulk:
         return sorted({b for p in range(self.num_samples) for b, m in self.mu[p][s].items() if b != NORMAL and m > min_mu})
 
 
-def load_bulk(path):
+def effective_counts(bulk, zeta):
+    """A copy of bulk whose reads are the effective counts (k_ip v_ip, k_ip d_ip), k_ip = 1 / (1 + (d_ip - 1) /
+    (zeta_p + 1)): the binomial (or read-error) loss on them has the beta-binomial's variance and stays linear in the
+    reads, so merged rows (sums of k v, k d) are exact. zeta: (P,) precisions, +inf (or above 1e100) for k = 1 in that
+    sample. The copy has precision None (its rows are binomial / read-error), count_scale k and effective_precision
+    zeta; chat, snvs_of and weight are recomputed (weight = sum of k d per segment, used by cn_loss "fractions" only)."""
+    import dataclasses
+    if bulk.count_scale is not None:
+        raise ValueError("the reads are already effective counts")
+    z = np.asarray(zeta, dtype=float)
+    if z.shape != (bulk.num_samples,) or not np.all(z > 0):
+        raise ValueError(f"zeta must be one positive value per sample ({bulk.num_samples})")
+    d = np.asarray(bulk.d, dtype=float)
+    k = 1.0 / (1.0 + (d - 1.0) / (z[None, :] + 1.0))
+    k = np.where(z[None, :] > 1e100, 1.0, k)
+    out = dataclasses.replace(bulk, v=k * np.asarray(bulk.v, dtype=float), d=k * d, precision=None, count_scale=k,
+                              effective_precision=z.copy())
+    if hasattr(bulk, "groups"):
+        out.groups = bulk.groups
+    return out
+
+
+def load_bulk(path, copy_numbers="copy_numbers.tsv"):
+    """The instance at path; copy_numbers: the file of (hat c^a_sp, hat c^b_sp, V_sp) in it (default copy_numbers.tsv,
+    read if present; another name must exist)."""
     path = Path(path)
+    if copy_numbers != "copy_numbers.tsv" and not (path / copy_numbers).exists():
+        raise FileNotFoundError(f"{path / copy_numbers}")
     snv, smp, sg, var, tot = [], [], [], [], []
     with open(path / "snvs.tsv", newline="") as fh:
         for r in csv.DictReader(fh, delimiter="\t"):
@@ -130,13 +204,41 @@ def load_bulk(path):
         ids = sorted(set(cl.values()))
         ci = {c: j for j, c in enumerate(ids)}
         cluster = np.array([ci[cl[m]] for m in snv_ids.tolist()])
-    return Bulk(v=v, d=d, seg=seg, mu=mu, snv_ids=snv_ids, segment_ids=segment_ids, cluster=cluster)
+    cn_file, copy_numbers = copy_numbers, None
+    if (path / cn_file).exists():
+        copy_numbers = np.full((P, len(segment_ids), 5), np.nan)
+        with open(path / cn_file, newline="") as fh:
+            for r in csv.DictReader(fh, delimiter="\t"):
+                p, s = int(r["sample"]), int(r["segment"])
+                if p not in pi or s not in si:
+                    continue
+                copy_numbers[pi[p], si[s]] = [float(r[c]) for c in ("chat_a", "chat_b", "var_a", "var_b", "cov_ab")]
+        if np.isnan(copy_numbers).any():
+            raise ValueError(f"{cn_file} must have every (segment, sample) of the instance")
+    mirrored = None
+    if (path / "mirrored_states.tsv").exists():
+        mirrored = [[] for _ in segment_ids]
+        with open(path / "mirrored_states.tsv", newline="") as fh:
+            for r in csv.DictReader(fh, delimiter="\t"):
+                if int(r["segment"]) in si:
+                    mirrored[si[int(r["segment"])]].append((int(r["x"]), int(r["y"])))
+    return Bulk(v=v, d=d, seg=seg, mu=mu, snv_ids=snv_ids, segment_ids=segment_ids, cluster=cluster,
+                copy_numbers=copy_numbers, mirrored=mirrored)
 
 
 def load_noise(path):
     """The instance's noise.json as a dict ({} if absent): error_rate, the read-error rate nu of every SNV row."""
     f = Path(path) / "noise.json"
     return json.load(open(f)) if f.exists() else {}
+
+
+def load_precision(path):
+    """The instance's precision.json (zeta: the beta-binomial precision zeta_p of the SNV rows per sample, in the
+    instance's sample order; window, balanced segments, bins, source). Raises if absent."""
+    f = Path(path) / "precision.json"
+    if not f.exists():
+        raise FileNotFoundError(f"{f}: no precision.json (precision 'auto')")
+    return json.load(open(f))
 
 
 def _read_clonesim(path):

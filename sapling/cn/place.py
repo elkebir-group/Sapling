@@ -249,8 +249,8 @@ class Placer:
                 states=st_kept,
                 multiplicity=M_kept,
                 segment=seg,
-                variant=np.ascontiguousarray(b.v[rows, p], dtype=np.int32),
-                total=np.ascontiguousarray(b.d[rows, p], dtype=np.int32),
+                variant=np.ascontiguousarray(b.v[rows, p], dtype=float),
+                total=np.ascontiguousarray(b.d[rows, p], dtype=float),
                 state_fractions=[[(x, y, float(m)) for (x, y), m in b.mu[p][s].items()] for s in range(S)],
                 mean_copy_number=b.chat[p].tolist(), segment_weight=b.weight[p].tolist(),
                 kappa=self.kappa, eps=self.eps)

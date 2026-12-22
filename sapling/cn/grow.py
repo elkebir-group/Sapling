@@ -40,6 +40,7 @@ estimated from the reads (--move-filter, filter.py).
 """
 import argparse
 import json
+import copy
 import math
 import time
 
@@ -51,6 +52,7 @@ from . import _core, moves as mv
 from .data import NORMAL, load_bulk, load_truth
 from .filter import FrequencyFilter, prevalence_bounds
 from .run import ancestor_agreement, fmt, relations
+from . import transition as tm
 from .tree import Tree, is_dev, p_lost, p_lost_dev, snv_option_kinds, snv_option_priors, tree_events
 
 
@@ -78,6 +80,90 @@ def read_counts_loss(q, nu):
     return -np.log(q), -np.log1p(-q)
 
 
+MAX_PRECISION = 1e100  # fastppm-CN's kMaxPrecision: a precision above it is +inf (the binomial or read-error loss)
+
+
+def _bb_term(t, n, s, tau):
+    """B_n(t) = -[lnGamma(s t + n) - lnGamma(s t)] + n log s (fastppm-CN's bb_term), continued below tau > 0 by its
+    tangent; tau = 0: +inf at t <= 0 (n > 0); 0 where n = 0."""
+    from scipy.special import digamma, gammaln
+    t, n = np.broadcast_arrays(np.asarray(t, dtype=float), np.asarray(n, dtype=float))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        x = np.maximum(t, tau) if tau > 0 else t
+        val = -(gammaln(s * x + n) - gammaln(s * x)) + n * math.log(s)
+        if tau > 0:
+            slope = -s * (digamma(s * tau + n) - digamma(s * tau))
+            val = np.where(t >= tau, val, val + slope * (t - tau))
+        else:
+            val = np.where(t > 0, val, np.inf)
+    return np.where(n == 0, 0.0, val)
+
+
+def bb_row_loss(x, v, d, s, nu=0.0):
+    """fastppm-CN's beta-binomial SNV row loss (CopyNumberADMM::snv_row_loss with precision s, error rate nu and tangent
+    point tau = nu) at the VAFs x = y / hat c, broadcast over x, v, d: with t = nu + (1 - 2 nu) x,
+    -[lnG(s t + v) - lnG(s t)] - [lnG(s (1 - t) + d - v) - lnG(s (1 - t))] + lnG(s + d) - lnG(s), each bracket continued
+    below nu by its tangent (nu > 0); nu = 0: +inf outside [0, 1]."""
+    from scipy.special import gammaln
+    x, v, d = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(v, dtype=float), np.asarray(d, dtype=float))
+    a = 1.0 - 2.0 * nu
+    L = (_bb_term(nu + a * x, v, s, nu) + _bb_term(nu + a * (1.0 - x), d - v, s, nu)
+         + (gammaln(s + d) - gammaln(s) - d * math.log(s)))
+    if nu <= 0:
+        L = np.where((x < 0) | (x > 1), np.inf, L)
+    return L
+
+
+def resolve_precision(value, instance=None, num_samples=None):
+    """The beta-binomial precision zeta_p of the SNV rows, (P,) or None (+inf: the binomial or read-error loss), from
+    None, "auto" (the instance's precision.json, key zeta, one per sample in the instance's sample order), a number (every
+    sample) or a (P,) array. Entries above MAX_PRECISION (or +inf) are +inf; None if no entry is finite."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        if value != "auto":
+            raise ValueError(f"precision must be None, 'auto', a number or one per sample, not {value!r}")
+        from .data import load_precision
+        x = np.asarray(load_precision(instance)["zeta"], dtype=float)
+    else:
+        x = np.asarray(value, dtype=float)
+        if x.ndim == 0:
+            if num_samples is None:
+                raise ValueError("a single precision needs num_samples")
+            x = np.full(int(num_samples), float(x))
+    if x.ndim != 1 or (num_samples is not None and len(x) != num_samples):
+        raise ValueError(f"precision must have one value per sample ({num_samples}), not shape {x.shape}")
+    if not np.all(x > 0):
+        raise ValueError("precision must be positive (+inf: the binomial loss)")
+    x = np.where(x > MAX_PRECISION, np.inf, x)
+    return x if np.isfinite(x).any() else None
+
+
+def _precision_of(bulk, precision):
+    """The precision in use: `precision` if given, else bulk.precision (None: +inf everywhere)."""
+    x = precision if precision is not None else getattr(bulk, "precision", None)
+    return resolve_precision(x, None, bulk.num_samples) if x is not None else None
+
+
+PRECISION_MODES = ("exact", "effective")
+
+
+def _effective_of(bulk, precision, precision_mode="exact"):
+    """(bulk, precision) as the losses see them. precision_mode "exact": unchanged (a finite precision: the exact
+    beta-binomial row loss, rows unmerged). "effective": with a finite precision (`precision`, else bulk.precision),
+    data.effective_counts(bulk, zeta) and precision None: the binomial / read-error row loss on the effective counts
+    (k v, k d), k = 1 / (1 + (d - 1) / (zeta_p + 1)), which merges exactly; without one, unchanged."""
+    if precision_mode not in PRECISION_MODES:
+        raise ValueError(f"precision_mode must be 'exact' or 'effective', not {precision_mode!r}")
+    if precision_mode == "exact":
+        return bulk, precision
+    prec = _precision_of(bulk, precision)
+    if prec is None:
+        return bulk, None
+    from .data import effective_counts
+    return effective_counts(bulk, prec), None
+
+
 def resolve_error_rate(value, instance):
     """nu from --read-error: a number in [0, 1/2), or 'auto' (the instance's noise.json, key error_rate, else 0)."""
     if value == "auto":
@@ -101,13 +187,54 @@ def merged_rows(seg, M):
             np.bincount(row_of, minlength=len(rows)).astype(float))
 
 
-def solve(bulk, tree, M, kappa=-1.0, eps=1.0, u_init=None, merge_rows=False, error_rate=0.0):
+def gaussian_quad_rows(bulk, states, p):
+    """The quad rows of the Gaussian copy-number loss of sample p (cn_loss "gaussian"): with V_sp^-1 = W^T W (W = L^T,
+    L the lower Cholesky factor), two rows per segment s, row j with m_j(v) = W[j, 0] a(v, s) + W[j, 1] b(v, s), target
+    W[j] . (hat c^a_sp, hat c^b_sp) and weight 1/2: their loss is sum_s 1/2 r_sp^T V_sp^-1 r_sp."""
+    prec = bulk.cn_precision()[p]
+    rows = []
+    for s, st in enumerate(states):
+        W = np.linalg.cholesky(prec[s]).T
+        a = np.array([x for x, _ in st], dtype=float)
+        b = np.array([y for _, y in st], dtype=float)
+        c = bulk.copy_numbers[p, s, :2]
+        for j in range(2):
+            rows.append(((W[j, 0] * a + W[j, 1] * b).tolist(), float(W[j] @ c), 0.5))
+    return rows
+
+
+def gaussian_cn_loss(bulk, states, u):
+    """(S,) the Gaussian copy-number term sum_p 1/2 r_sp^T V_sp^-1 r_sp of every segment at usages u (P x k), computed
+    directly (states[s][v]: the state of clone v on s)."""
+    prec = bulk.cn_precision()
+    out = np.zeros(len(states))
+    for s, st in enumerate(states):
+        ab = np.asarray(st, dtype=float)               # k x 2
+        r = bulk.copy_numbers[:, s, :2] - u @ ab       # P x 2
+        out[s] = 0.5 * np.einsum("pi,pij,pj->", r, prec[:, s], r)
+    return out
+
+
+def solve(bulk, tree, M, kappa=-1.0, eps=1.0, u_init=None, merge_rows=False, error_rate=0.0, cn_loss="fractions",
+          precision=None, precision_mode="exact"):
     """fastppm-CN on every sample, started from the usages u_init (P x k) if given. Returns
     (loss, lower bound, u of shape P x k, converged). merge_rows: the SNVs of one segment with the
     same multiplicities are one row with their reads summed (the same loss as a function of the
     frequencies: fastppm-CN leaves out the binomial coefficients; with error_rate nu > 0 the same holds for the
-    read-error loss). error_rate: the read-error rate nu of every SNV row (0: the binomial loss)."""
+    read-error loss). error_rate: the read-error rate nu of every SNV row (0: the binomial loss).
+    cn_loss "gaussian": the copy-number term is the Gaussian on the observed mean copy numbers (gaussian_quad_rows; no
+    state rows, no state fractions) and the VAF denominator is hat c^a_sp + hat c^b_sp. precision: the beta-binomial
+    precision zeta_p of the SNV rows (None: bulk.precision, else +inf; see resolve_precision); with a finite precision the
+    solves get Instance::precision zeta_p and merge_rows is off (a sum of beta-binomial counts is not beta-binomial).
+    precision_mode "effective": the reads are the effective counts of that precision instead (_effective_of; rows
+    binomial / read-error, merge_rows as given). The reads go to fastppm-CN as real numbers."""
+    bulk, precision = _effective_of(bulk, precision, precision_mode)
+    prec = _precision_of(bulk, precision)
+    if prec is not None:
+        merge_rows = False
     S = bulk.num_segments
+    gauss = cn_loss == "gaussian"
+    chat = bulk.chat_of(cn_loss)
     st = tree.states(S)
     M = np.ascontiguousarray(M, dtype=np.int32)
     seg = np.ascontiguousarray(bulk.seg, dtype=np.int32)
@@ -116,23 +243,27 @@ def solve(bulk, tree, M, kappa=-1.0, eps=1.0, u_init=None, merge_rows=False, err
         row_of, seg, M, cnt = merged_rows(seg, M)
         V = np.zeros((len(seg), bulk.num_samples))
         D = np.zeros((len(seg), bulk.num_samples))
-        np.add.at(V, row_of, bulk.v)  # integer counts: exact sums
+        np.add.at(V, row_of, bulk.v)  # integer counts: exact sums (effective counts: sums in SNV order, as the core)
         np.add.at(D, row_of, bulk.d)
         cnt = cnt.tolist()
     L = lb = 0.0
     ok = True
     u = np.zeros((bulk.num_samples, tree.k))
     for p in range(bulk.num_samples):
+        cnkw = (dict(states=[], state_fractions=[], quad_rows=gaussian_quad_rows(bulk, st, p)) if gauss else
+                dict(states=st, state_fractions=[[(x, y, float(m)) for (x, y), m in bulk.mu[p][s].items()] for s in range(S)],
+                     segment_weight=bulk.weight[p].tolist()))
         res = fastppm.regress_copy_number(
-            parent=tree.parent, states=st, multiplicity=M, segment=seg,
-            variant=np.ascontiguousarray(V[:, p], dtype=np.int32),
-            total=np.ascontiguousarray(D[:, p], dtype=np.int32), row_snvs=cnt,
-            state_fractions=[[(x, y, float(m)) for (x, y), m in bulk.mu[p][s].items()] for s in range(S)],
-            mean_copy_number=bulk.chat[p].tolist(), segment_weight=bulk.weight[p].tolist(),
+            parent=tree.parent, multiplicity=M, segment=seg,
+            variant=np.ascontiguousarray(V[:, p], dtype=float),
+            total=np.ascontiguousarray(D[:, p], dtype=float), row_snvs=cnt,
+            mean_copy_number=chat[p].tolist(),
             kappa=kappa, eps=eps, initial_usages=None if u_init is None else np.asarray(u_init[p], dtype=float).tolist(),
-            error_rate=[float(error_rate)] if error_rate > 0 else None)
-        # calls of states that no clone has: fastppm-CN leaves them out, their error is mu^2
-        missing = sum(bulk.weight[p, s] * m * m for s in range(S) for x, m in bulk.mu[p][s].items() if x not in set(st[s]))
+            error_rate=[float(error_rate)] if error_rate > 0 else None,
+            **(dict(precision=float(prec[p])) if prec is not None and np.isfinite(prec[p]) else {}), **cnkw)
+        # calls of states that no clone has: fastppm-CN leaves them out, their error is mu^2 (none in the Gaussian)
+        missing = 0.0 if gauss else sum(bulk.weight[p, s] * m * m for s in range(S) for x, m in bulk.mu[p][s].items()
+                                        if x not in set(st[s]))
         L += res["loss"] + missing
         lb += res["lower_bound"] + missing
         u[p] = res["usages"]
@@ -140,21 +271,42 @@ def solve(bulk, tree, M, kappa=-1.0, eps=1.0, u_init=None, merge_rows=False, err
     return L, lb, u, ok
 
 
-def choose_multiplicities(bulk, tree, u, options, omega=None, error_rate=0.0):
+def choose_multiplicities(bulk, tree, u, options, omega=None, error_rate=0.0, chat=None, precision=None,
+                          precision_mode="exact"):
     """For every SNV, the allowed multiplicities (over the clones) that fit its reads best:
     the least SNV row loss (read_counts_loss with error_rate) in all samples, minus the log prior
     of the multiplicities with the SNV birth weights omega[(c, s)] = (before, after) if given (MAP).
-    Returns (M, chosen), chosen[(c, s)] the index of the option of every SNV of the group."""
+    Returns (M, chosen), chosen[(c, s)] the index of the option of every SNV of the group. chat: (P, S) VAF
+    denominators (default bulk.chat). precision: (P,) zeta_p of the beta-binomial row loss (bb_row_loss, per SNV; None:
+    bulk.precision, else the binomial or read-error loss); the VAF is clipped to [1e-12, 1 - 1e-12] when nu = 0, as for
+    the binomial choice. precision_mode "effective": the binomial / read-error choice on the effective counts
+    (_effective_of; v A + (d - v) B)."""
+    chat = bulk.chat if chat is None else chat
+    bulk, precision = _effective_of(bulk, precision, precision_mode)
+    prec = _precision_of(bulk, precision)
     M = np.zeros((len(bulk.seg), tree.k), dtype=int)
     chosen = {}
     for key, g in options.items():
         (c, s), idx, O = key, g["idx"], g["O"]
         V, D = bulk.v[idx], bulk.d[idx]
-        if error_rate > 0:
-            A, B = read_counts_loss((O @ u.T) / bulk.chat[:, s][None, :], error_rate)  # options x samples
+        if prec is not None:  # beta-binomial in the samples with a finite precision, per SNV (not linear in the reads)
+            q = (O @ u.T) / chat[:, s][None, :]                                          # options x samples
+            if error_rate <= 0:
+                q = _clip(q)
+            A, B = read_counts_loss(q, error_rate)
+            nll = np.zeros((len(idx), len(O)))
+            for p in range(bulk.num_samples):
+                if np.isfinite(prec[p]):
+                    nll += bb_row_loss(q[None, :, p], V[:, p, None], D[:, p, None], prec[p], error_rate)
+                elif error_rate > 0:
+                    nll += np.outer(V[:, p], A[:, p]) + np.outer(D[:, p] - V[:, p], B[:, p])
+                else:
+                    nll -= np.outer(V[:, p], np.log(q[:, p])) + np.outer(D[:, p] - V[:, p], np.log1p(-q[:, p]))
+        elif error_rate > 0:
+            A, B = read_counts_loss((O @ u.T) / chat[:, s][None, :], error_rate)  # options x samples
             nll = V @ A.T + (D - V) @ B.T                                                # SNVs x options
         else:  # the binomial loss as before (bit for bit)
-            prob = _clip((O @ u.T) / bulk.chat[:, s][None, :])                        # options x samples
+            prob = _clip((O @ u.T) / chat[:, s][None, :])                        # options x samples
             nll = -(V @ np.log(prob).T + (D - V) @ np.log1p(-prob).T)                    # SNVs x options
         if omega is not None:
             nll = nll + _neg_log_prior(g, omega[key])[None, :]
@@ -340,20 +492,36 @@ def _groups(bulk):
     return groups
 
 
-def score(bulk, tree, u0, rounds=3, kappa=-1.0, eps=1.0, M=None, prior="copy", alpha=1.0, merge_rows=False, error_rate=0.0):
+def score(bulk, tree, u0, rounds=3, kappa=-1.0, eps=1.0, M=None, prior="copy", alpha=1.0, merge_rows=False, error_rate=0.0,
+          cn_loss="fractions", transition=None, precision=None, precision_mode="exact"):
     """Loss of a tree, alternating the multiplicities and the usages from usages u0
     (P x k). With M given, the multiplicities are fixed (and the loss is that of fastppm-CN,
     without the prior). Returns dict(loss, lower, u, M, prior, omega). merge_rows: as in solve()
     (the C++ core's merge_rows). error_rate: the read-error rate nu of the SNV row loss, in the
-    choice of the multiplicities and in the solves (the C++ core's error_rate).
+    choice of the multiplicities and in the solves (the C++ core's error_rate). cn_loss: "fractions" (the squared error on
+    the state fractions mu, and mu^2 for called states no clone has) or "gaussian" (sum over (s, p) of
+    1/2 r_sp^T V_sp^-1 r_sp on the observed mean copy numbers, with hat c_sp = hat c^a_sp + hat c^b_sp as the VAF
+    denominator; the C++ core's cn_loss).
 
     prior "copy": every SNV takes the MAP multiplicities (binomial NLL minus log prior on
     mutated copy numbers, conditioned on the SNV being present), the SNV birth weights omega of
     every (cluster, segment) whose edge changes the segment take an omega_step after each
     choice, and the loss adds -sum_i log prior(M_i) - alpha sum log omega. prior "none": the
-    best fit alone."""
+    best fit alone. prior "transition": "copy", and the loss adds -log P of the states and doublings under the transition
+    matrix with parameters `transition` (a transition.Params; transition.log_prior); the result's "tprior" is -log P.
+    precision, precision_mode: as in solve() (precision_mode "effective": every step on the effective counts)."""
+    bulk, precision = _effective_of(bulk, precision, precision_mode)
+    if prior == "transition":
+        if transition is None:
+            raise ValueError("prior 'transition' needs transition (a transition.Params)")
+        seg, dt = tm.log_prior(tree, bulk.num_segments, transition)
+        nlp = -(float(seg.sum()) + dt)
+        r = score(bulk, tree, u0, rounds, kappa, eps, M, "copy", alpha, merge_rows, error_rate, cn_loss, precision=precision)
+        r.update(loss=r["loss"] + nlp, lower=r["lower"] + nlp, tprior=nlp)
+        return r
     if M is not None:
-        L, lb, u, ok = solve(bulk, tree, M, kappa, eps, u_init=u0, merge_rows=merge_rows, error_rate=error_rate)
+        L, lb, u, ok = solve(bulk, tree, M, kappa, eps, u_init=u0, merge_rows=merge_rows, error_rate=error_rate,
+                             cn_loss=cn_loss, precision=precision)
         return dict(loss=L, lower=lb, u=u, M=M, converged=ok, prior=0.0, omega=None)
     if prior not in ("copy", "none"):
         raise ValueError(f"prior must be 'copy' or 'none', not {prior!r}")
@@ -363,15 +531,16 @@ def score(bulk, tree, u0, rounds=3, kappa=-1.0, eps=1.0, M=None, prior="copy", a
     use = prior == "copy"
     omega = _initial_omega(options) if use else None
     u, prev, pt = np.asarray(u0, dtype=float), None, 0.0
+    chat = bulk.chat_of(cn_loss)
     for _ in range(rounds):
-        M, chosen = choose_multiplicities(bulk, tree, u, options, omega, error_rate)
+        M, chosen = choose_multiplicities(bulk, tree, u, options, omega, error_rate, chat, precision)
         if prev is not None and np.array_equal(M, prev):
             break
         if use:
             omega = _update_omega(options, chosen, omega, alpha)
             pt = _prior_term(bulk, options, chosen, omega, alpha)
         L, lb, u, ok = solve(bulk, tree, M, kappa, eps, u_init=u, merge_rows=merge_rows,
-                             error_rate=error_rate)  # warm start from the last usages
+                             error_rate=error_rate, cn_loss=cn_loss, precision=precision)  # warm start from the last usages
         prev = M
     return dict(loss=L + pt, lower=lb + pt, u=u, M=M, converged=ok, prior=pt, omega=omega)
 
@@ -379,9 +548,42 @@ def score(bulk, tree, u0, rounds=3, kappa=-1.0, eps=1.0, M=None, prior="copy", a
 # ----------------------------------------------------------------------- search
 
 def make_scorer(bulk, kappa=-1.0, eps=1.0, threads=8, prior="copy", alpha=1.0, merge_rows=False, warm_state=False,
-                error_rate=0.0):
-    """The C++ scoring core (sapling.cn._core) for this input (prior, merge_rows and error_rate as in
-    score(); warm_state: see Search)."""
+                error_rate=0.0, cn_loss="fractions", transition=None, precision=None, precision_mode="exact"):
+    """_make_scorer, then (a finite precision: `precision`, else bulk.precision) Scorer.set_precision: beta-binomial SNV
+    rows with precision zeta_p, merge_rows off. precision_mode "effective": the core gets the effective counts of that
+    precision instead (_effective_of) and no precision (binomial / read-error rows, merge_rows as given)."""
+    bulk, precision = _effective_of(bulk, precision, precision_mode)
+    sc = _make_scorer(bulk, kappa, eps, threads, prior, alpha, merge_rows, warm_state, error_rate, cn_loss, transition)
+    prec = _precision_of(bulk, precision)
+    if prec is not None:
+        sc.set_precision(np.ascontiguousarray(prec, dtype=float))
+    return sc
+
+
+def _make_scorer(bulk, kappa=-1.0, eps=1.0, threads=8, prior="copy", alpha=1.0, merge_rows=False, warm_state=False,
+                 error_rate=0.0, cn_loss="fractions", transition=None):
+    """The C++ scoring core (sapling.cn._core) for this input (prior, merge_rows, error_rate, cn_loss and transition as
+    in score(); warm_state: see Search). With prior "transition" the core runs with the prior "copy" and
+    Scorer.set_transition(True, *transition)."""
+    if prior == "transition":
+        if transition is None:
+            raise ValueError("prior 'transition' needs transition (a transition.Params)")
+        sc = _make_scorer(bulk, kappa, eps, threads, "copy", alpha, merge_rows, warm_state, error_rate, cn_loss)
+        sc.set_transition(True, *transition.tuple())
+        return sc
+    if cn_loss == "gaussian":
+        sc = _core.Scorer(
+            segment=bulk.seg, variant=bulk.v, total=bulk.d, cluster=bulk.cluster,
+            calls=[[[(x, y, float(m)) for (x, y), m in bulk.mu[p][s].items()] for s in range(bulk.num_segments)]
+                   for p in range(bulk.num_samples)],
+            mean_copy_number=bulk.chat_of(cn_loss).tolist(), segment_weight=bulk.weight.tolist(), kappa=kappa, eps=eps,
+            threads=threads, prior=prior, alpha=alpha, merge_rows=merge_rows, warm_state=warm_state,
+            error_rate=float(error_rate), cn_loss="gaussian", copy_numbers=np.ascontiguousarray(bulk.copy_numbers))
+        if bulk.vaf_denominator is not None:  # VAF denominators from a tree (Search chat "tree")
+            sc.set_chat(np.ascontiguousarray(bulk.vaf_denominator, dtype=float))
+        return sc
+    if cn_loss != "fractions":
+        raise ValueError(f"cn_loss must be 'fractions' or 'gaussian', not {cn_loss!r}")
     return _core.Scorer(
         segment=bulk.seg, variant=bulk.v, total=bulk.d, cluster=bulk.cluster,
         calls=[[[(x, y, float(m)) for (x, y), m in bulk.mu[p][s].items()] for s in range(bulk.num_segments)]
@@ -390,15 +592,27 @@ def make_scorer(bulk, kappa=-1.0, eps=1.0, threads=8, prior="copy", alpha=1.0, m
         prior=prior, alpha=alpha, merge_rows=merge_rows, warm_state=warm_state, error_rate=float(error_rate))
 
 
+def tree_chat(bulk, tree, u, floor=0.05):
+    """(P, S) VAF denominators from the tree: hat c_sp(T, u) = sum_v u_pv (a_{v,s} + b_{v,s}) over every clone, the root
+    (normal, (1, 1)) included (u is P x k with the root's column; its rows sum to 1); a doubled clone uses its own
+    state. Values below `floor` are raised to it. Returns (chat, number of (p, s) where the floor binds)."""
+    st = np.asarray(tree.states(bulk.num_segments), dtype=float)   # S x k x 2
+    chat = np.asarray(u, dtype=float) @ st.sum(-1).T                # P x S
+    low = chat < floor
+    return np.where(low, floor, chat), int(low.sum())
+
+
 def _encode(tree):
     """(parent, clusters, copy-number events, doubling flags) of a tree, for the C++ core."""
     return (tree.parent, [sorted(c) for c in tree.clusters], [[(s, b[0], b[1]) for s, b in x.items()] for x in tree.cn],
             [int(x is not None) for x in tree.dbl])
 
 
-def all_events(bulk):
+def all_events(bulk, cn_loss="fractions"):
+    """Every SNV cluster and every copy-number event (s, B) of a candidate state (Bulk.cn_states: the called states,
+    and with cn_loss "gaussian" the mirrored states)."""
     return ([("c", c) for c in range(bulk.cluster.max() + 1)]
-            + [("s", s, b) for s in range(bulk.num_segments) for b in bulk.cn_events(s)])
+            + [("s", s, b) for s in range(bulk.num_segments) for b in bulk.cn_states(s, cn_loss)])
 
 
 def majority_states(bulk):
@@ -453,7 +667,8 @@ class Search:
                  growth_events="all", segment_step="off", prescreen_keep=50, prescreen_usage="expand", cluster_step="off",
                  cluster_sweep="on", prescreen_clusters="off", prescreen_cluster_keep=50, option_cache="on",
                  recurrence="off", segment_states="called", budget=None, m=3, budget_schedule="fixed",
-                 doubling_events="off"):
+                 doubling_events="off", cn_loss="fractions", transition_params=None, gamma_sym="on", chat="data",
+                 precision=None, precision_mode="exact"):
         """Candidates are screened with one round of alternation and at most screen_iterations
         iterations of fastppm-CN per sample; the best screen * beam of a growth step (screen * 5
         when polishing) are scored fully.
@@ -528,10 +743,67 @@ class Search:
         and polishing may add a doubling at the budget (the next budget step makes room with its forced drops). An SNV
         on such an edge with an event on its segment has three SNV birth positions (before the doubling, between it
         and the event, after the event; tree.snv_option_table), weighted by omega like the two positions elsewhere.
-        "off": as before."""
+        "off": as before.
+
+        cn_loss: the copy-number term of the loss (score()): "fractions", the squared error on the state fractions mu;
+        "gaussian", the Gaussian on the observed mean copy numbers (bulk.copy_numbers). Every fixed-u evaluation of the
+        core (segment losses, the pre-screens, the budget pass) uses the same term. With "gaussian" the candidate states
+        of segment s (the events of growth and polishing, and the states the segment and budget steps may set) also
+        hold the mirrored states of bulk.mirrored (Bulk.cn_states).
+
+        prior "transition" (decifer2 docs/methods/transition-matrix.md): the prior "copy" on mutated copy numbers, and
+        every score, segment loss and pre-screen adds -log P of the states (per segment, -log Q of both copy numbers on
+        every edge) and of the doublings (Scorer.set_transition). There is no budget (budget must be None): every
+        copy-number event and doubling is kept or not by the change of the objective. The segment step of
+        fixed_u_steps is then _tm_segment_step (Scorer.segment_tm_pass: per segment the best of move, change of state,
+        add (m parallel events computed after the pre-screen), drop and merge, at fixed u, while L_s falls), accepted
+        as _fixed_u_step does. The parameters (transition_params, a transition.Params; None: the count estimates on
+        the start tree) are re-estimated by hard EM (em_update: transition.counts and transition.estimate, gamma_sym
+        "on": gamma_plus = gamma_minus) after every growth step from the best tree; the beam's losses are moved to the
+        new parameters (-log P does not depend on u). self.tm_log: per growth step the objective and its terms.
+
+        chat: the VAF denominator hat c_sp of the SNVs on s in sample p. "data" (default): hat c^a_sp + hat c^b_sp of
+        the data (cn_loss "gaussian") or of the calls ("fractions"). "tree" (cn_loss "gaussian" only): the tree's mean
+        copy number sum_v u_pv (a_{v,s} + b_{v,s}) (tree_chat), held fixed during every solve and set between solves by
+        update_chat(tree, u) (or set_chat); until the first update it is the data's. The Search then works on a
+        shallow copy of bulk whose vaf_denominator it sets, so every Python path (solve, choose_multiplicities, score)
+        and the core (Scorer.set_chat) use the current one. L_s stays on the observed (hat c^a_sp, hat c^b_sp).
+
+        precision_mode (with a finite precision): "exact" (default), the beta-binomial row loss per SNV, rows unmerged;
+        "effective", the Search works on data.effective_counts(bulk, zeta) (reads k v, k d, k = 1 / (1 + (d - 1) /
+        (zeta_p + 1))) with no precision: every path (core, choice of the mutated copy numbers, pre-screens, segment /
+        cluster / transition passes, Python reference) sees only the effective counts, the rows are binomial /
+        read-error and merge_rows applies. self.effective_precision: the zeta_p used (None otherwise)."""
+        bulk, precision = _effective_of(bulk, precision, precision_mode)
+        self.precision_mode = precision_mode
+        self.effective_precision = getattr(bulk, "effective_precision", None)
+        if chat not in ("data", "tree"):
+            raise ValueError(f"chat must be 'data' or 'tree', not {chat!r}")
+        if chat == "tree" and cn_loss != "gaussian":
+            raise ValueError("chat 'tree' needs cn_loss 'gaussian'")
+        if chat == "data" and getattr(bulk, "vaf_denominator", None) is not None:
+            raise ValueError("chat 'data' with bulk.vaf_denominator set")
+        if chat == "tree":
+            bulk = copy.copy(bulk)
+            bulk.vaf_denominator = None
+        self.chat = chat
         self.bulk, self.beam, self.screen, self.log = bulk, beam, screen, log
+        if prior not in ("copy", "none", "transition"):
+            raise ValueError(f"prior must be copy, none or transition, not {prior!r}")
+        self.tprior = prior == "transition"
+        if gamma_sym not in ("off", "on"):
+            raise ValueError("gamma_sym must be off/on")
+        self.gamma_sym = gamma_sym == "on"
+        if self.tprior and budget is not None:
+            raise ValueError("prior 'transition' has no budget: budget must be None")
+        if self.tprior and transition_params is None:
+            transition_params = tm.estimate(tm.counts(start_tree(bulk, trunk), bulk.num_segments), self.gamma_sym)
+        self.tparams = transition_params if self.tprior else None
+        self.tm_log = []
         bulk.groups = _groups(bulk)
-        self.events = all_events(bulk)
+        if cn_loss not in ("fractions", "gaussian"):
+            raise ValueError(f"cn_loss must be 'fractions' or 'gaussian', not {cn_loss!r}")
+        self.events = all_events(bulk, cn_loss)
         if doubling not in ("off", "on"):
             raise ValueError("doubling must be off/on")
         self.doubling = doubling == "on"
@@ -555,7 +827,8 @@ class Search:
         self.prescreen_cluster_keep = int(prescreen_cluster_keep)
         self._prescreen_rank = {}  # Tree.key -> rank of its gain among its beam tree's copy-number extensions
         # the copy-number states the segment step may add on each segment: the called states (as all_events)
-        self._add_states = [[tuple(b) for b in bulk.cn_events(s)] for s in range(bulk.num_segments)]
+        # (with cn_loss "gaussian" also the mirrored states, Bulk.cn_states)
+        self._add_states = [[tuple(b) for b in bulk.cn_states(s, cn_loss)] for s in range(bulk.num_segments)]
         if segment_states not in ("called", "called+normal", "wide"):
             raise ValueError("segment_states must be called, called+normal or wide")
         self.segment_states = segment_states
@@ -568,8 +841,13 @@ class Search:
         self.merge_rows, self.screen_iterations = bool(merge_rows), int(screen_iterations)
         self.warm_state, self.kappa_reuse, self.batch_accept = warm_state == "on", kappa_reuse == "on", batch_accept == "on"
         self.error_rate = float(error_rate)
+        # beta-binomial precision zeta_p of the SNV rows (None: bulk.precision, else +inf); a number or (P,) array
+        # ("auto" is resolved by the caller with resolve_precision(value, instance))
+        self.precision = _precision_of(bulk, precision)
+        self.cn_loss = cn_loss
         self.scorer = make_scorer(bulk, kappa, eps, threads=workers, prior=prior, alpha=alpha, merge_rows=self.merge_rows,
-                                  warm_state=self.warm_state, error_rate=self.error_rate)
+                                  warm_state=self.warm_state, error_rate=self.error_rate, cn_loss=cn_loss,
+                                  transition=self.tparams, precision=self.precision)
         if hasattr(self.scorer, "set_option_cache"):
             self.scorer.set_option_cache(option_cache == "on")
         if recurrence not in ("off", "on"):
@@ -936,6 +1214,8 @@ class Search:
                 raise RuntimeError(f"the start tree cannot be brought to {self._E} events")
             beam = [(t1, u1, l1, lo1)]
         self.history = [beam[0]]
+        if self.tprior:
+            self.tm_record(k0, beam[0])
         start = time.time()
         for kk in range(3, k + 1):
             self._E = self.budget_at(kk, k, k0, E0)
@@ -1011,6 +1291,11 @@ class Search:
                                       per_tree=per_tree, items=items, events=[b[0].num_events() for b in beam]))
             if self.budget_schedule != "fixed" and self.budget is not None:
                 self.step_log[-1]["E"] = self._E
+            if self.tprior:  # hard EM: the parameters from the best tree; the beam's losses under the new parameters
+                before, nb = beam[0][2], [self.nlp(b[0]) for b in beam]
+                self.em_update(beam[0][0], where=f"{kk} clones")
+                beam = sorted(self.reprior(beam, nb), key=lambda b: b[2])
+                self.tm_record(kk, beam[0], before)
             self.history.append(beam[0])
             if self.log:
                 ref = f", refill {added} of {tries} tried" if self.refill != "off" and distinct < self.beam else ""
@@ -1380,7 +1665,8 @@ class Search:
         done = []
         while True:
             changed = False
-            seg = self.segment_step if self.budget is None else self._budget_segment_step
+            seg = (self._tm_segment_step if self.tprior else
+                   self.segment_step if self.budget is None else self._budget_segment_step)
             for name, on, step in (("segment", self.segment_step_on, seg),
                                    ("cluster", self.cluster_step_on, self.cluster_step)):
                 if not on:
@@ -1391,6 +1677,94 @@ class Search:
             if not changed or not (self.segment_step_on and self.cluster_step_on):
                 break
         return tree, u, loss, lower, done
+
+    def _tm_segment_step(self, tree, u, loss, lower, where="", log=True):
+        """The segment step of fixed_u_steps under the transition prior: passes of Scorer.segment_tm_pass (per segment,
+        at fixed u, the best of move, change of state, add, drop and merge while L_s, with -log P_s, falls; the states
+        of segment_states, m = self.m parallel events per add after the pre-screen), applied and accepted as
+        _fixed_u_step says. Returns (tree, u, loss, lower, passes that changed the tree)."""
+        tree = self._with_dev(tree)
+        states = self._states_for(self.segment_states)
+        wide = self.segment_states == "wide"
+        head = f"  segment" if log and not where else f"    {where} segment"
+
+        def propose(t, uu):
+            t0 = time.time()
+            if self.log:
+                self.log(f"{head} pass (transition): {t.num_events()} events, segment moves at fixed u ...")
+            res = self.scorer.segment_tm_pass(_encode(t), np.asarray(uu, dtype=float), states, self.rounds, 1000,
+                                              self.parallel_m, wide)
+            out = {s: (base - best, evs) for s, base, best, mv_, evs in res if mv_ > 0}
+            if self.log:
+                self.log(f"{head} pass (transition): {len(out)} segments with moves ({sum(r[3] for r in res)} moves), "
+                         f"gain at u {sum(g for g, _ in out.values()):.1f}, {time.time() - t0:.1f}s; re-solving")
+            return out
+        return self._fixed_u_step("segment", tree, u, loss, lower, propose, self._with_segments,
+                                  lambda t, s, ch, v: s in t.cn[v] and all(w != v for w, x, y in ch), where, log)
+
+    # ------------------------------------------------------------ transition prior: hard EM, terms of the objective
+
+    def nlp(self, tree):
+        """-log P of a tree under the current parameters (Scorer.log_prior)."""
+        seg, dt = self.scorer.log_prior(_encode(tree))
+        return -(float(np.sum(seg)) + float(dt))
+
+    def em_update(self, tree, where=""):
+        """Hard EM: the parameters re-estimated from the counts on `tree` (transition.estimate; gamma_sym), set on the
+        scorer, logged. Returns the new transition.Params."""
+        c = tm.counts(tree, self.bulk.num_segments)
+        old, new = self.tparams, tm.estimate(c, self.gamma_sym)
+        self.tparams = new
+        self.scorer.set_transition(True, *new.tuple())
+        self.tm_params_log = getattr(self, "tm_params_log", [])
+        self.tm_params_log.append(dict(where=where, counts=c, params=new.as_dict(), time=time.time()))
+        if self.log:
+            f = lambda p: (f"gamma+ {p.gamma_plus:.5g}, gamma- {p.gamma_minus:.5g}, xi {p.xi:.5g}, "
+                           f"gamma_d {p.gamma_d:.5g}")
+            self.log(f"  EM{' ' + where if where else ''}: counts n {c['n']}, n+ {c['n_plus']}, n- {c['n_minus']}, "
+                     f"sum|delta| {c['abs_delta']}, doublings {c['doublings']} of {c['eligible']} eligible edges; "
+                     f"{f(old)} -> {f(new)}")
+        return new
+
+    def reprior(self, entries, nlp_before):
+        """(tree, u, loss, lower, ...) entries with loss and lower moved to the current parameters, given each entry's
+        -log P under the parameters it was scored with (nlp_before): -log P does not depend on u, so loss - nlp_before
+        + (-log P now) is the score under the new parameters."""
+        out = []
+        for e, nb in zip(entries, nlp_before):
+            d = self.nlp(e[0]) - nb
+            out.append((e[0], e[1], e[2] + d, e[3] + d) + tuple(e[4:]))
+        return out
+
+    def em_entry(self, entry, where=""):
+        """em_update from entry's tree, and the entry (tree, u, loss, lower, ...) under the new parameters."""
+        nb = self.nlp(entry[0])
+        self.em_update(entry[0], where=where)
+        return self.reprior([entry], [nb])[0]
+
+    def terms(self, tree, u, loss):
+        """The objective's terms at (tree, u, loss): L_s (sum of Scorer.frac_losses at u), -log P, and L_SNV = loss -
+        L_s - (-log P) (SNV rows and the prior on mutated copy numbers)."""
+        Ls = float(np.sum(self.scorer.frac_losses(_encode(tree), np.asarray(u, dtype=float))))
+        nlp = self.nlp(tree) if self.tprior else 0.0
+        return dict(objective=float(loss), L_s=Ls, nlp=nlp, L_SNV=float(loss) - Ls - nlp)
+
+    def tm_record(self, k, entry, before=None):
+        """Log and keep (self.tm_log) the objective and its terms, the copy-number events, doublings, recurrent (s, B)
+        pairs and the parameters of a best tree."""
+        t, u, loss = entry[0], entry[1], entry[2]
+        d = dict(k=k, **self.terms(t, u, loss), objective_before_em=None if before is None else float(before),
+                 cn_events=sum(len(x) for x in t.cn), doublings=sum(x is not None for x in t.dbl),
+                 recurrent=len(t.recurrent()), params=self.tparams.as_dict(), time=time.time())
+        self.tm_log.append(d)
+        if self.log:
+            p = self.tparams
+            self.log(f"  {k} clones (transition): objective {d['objective']:.1f}"
+                     f"{'' if before is None else f' ({before:.1f} before EM)'}, L_SNV {d['L_SNV']:.1f}, L_s {d['L_s']:.1f}, "
+                     f"-log P {d['nlp']:.1f}; {d['cn_events']} copy-number events, {d['doublings']} doublings, "
+                     f"{d['recurrent']} recurrent (s, B); gamma+ {p.gamma_plus:.5g}, gamma- {p.gamma_minus:.5g}, "
+                     f"xi {p.xi:.5g}, gamma_d {p.gamma_d:.5g}")
+        return d
 
     def _budget_segment_step(self, tree, u, loss, lower, where="", log=True):
         """The segment step of fixed_u_steps under the budget: budget_step(E) to convergence. Returns (tree, u, loss,
@@ -1681,6 +2055,31 @@ class Search:
         x = self._local_opt.get(tree.key())
         return x is not None and np.array_equal(x, np.asarray(u))
 
+    def set_chat(self, chat):
+        """Set the VAF denominators (P x S; chat "tree") on the bulk copy and the core; the caches of scored trees
+        (polish reuse, local optima, kappa) are cleared, since their losses used the old denominators."""
+        if self.chat != "tree":
+            raise ValueError("set_chat needs chat 'tree'")
+        x = np.array(chat, dtype=float)
+        if x.shape != (self.bulk.num_samples, self.bulk.num_segments) or not np.all(np.isfinite(x)) or not np.all(x > 0):
+            raise ValueError("chat must be (samples x segments), positive and finite")
+        self.bulk.vaf_denominator = x
+        self.scorer.set_chat(np.ascontiguousarray(x))
+        if self._cache is not None:
+            self._cache = {}
+        self._local_opt, self._kappa = {}, {}
+
+    def update_chat(self, tree, u, floor=0.05):
+        """set_chat(tree_chat(tree, u)). Returns dict(max_delta = max_{p,s} |new - old|, clamped = number of (p, s) at
+        the floor, median_vs_data = median_{p,s} |new - (hat c^a_sp + hat c^b_sp)|)."""
+        new, clamped = tree_chat(self.bulk, tree, u, floor)
+        old = self.bulk.chat_of(self.cn_loss)
+        data = self.bulk.copy_numbers[:, :, 0] + self.bulk.copy_numbers[:, :, 1]
+        out = dict(max_delta=float(np.max(np.abs(new - old))), clamped=clamped,
+                   median_vs_data=float(np.median(np.abs(new - data))))
+        self.set_chat(new)
+        return out
+
     def close(self):
         pass
 
@@ -1746,8 +2145,14 @@ def main():
     ap.add_argument("--kappa", type=float, default=-1.0)
     ap.add_argument("--eps", type=float, default=1.0)
     ap.add_argument("--screen", type=int, default=3)
-    ap.add_argument("--prior", choices=["none", "copy"], default="copy",
-                    help="prior on mutated copy numbers in the choice of multiplicities (none: best fit alone)")
+    ap.add_argument("--prior", choices=["none", "copy", "transition"], default="copy",
+                    help="prior on mutated copy numbers in the choice of multiplicities (none: best fit alone); transition: "
+                         "copy, and -log P of the transition matrix on states and doublings (no budget; hard EM)")
+    ap.add_argument("--transition-params", type=str, default=None,
+                    help="with --prior transition: JSON file of the start parameters {gamma_plus, gamma_minus, xi, gamma_d} "
+                         "(default: the count estimates on the start tree)")
+    ap.add_argument("--gamma-sym", choices=["off", "on"], default="on",
+                    help="with --prior transition: gamma_plus = gamma_minus in the EM")
     ap.add_argument("--polish-reuse", choices=["off", "on"], default="on",
                     help="polishing keeps the screened losses of moves across sweeps and re-screens part of them")
     ap.add_argument("--polish-merge", choices=["off", "on"], default="on",
@@ -1831,6 +2236,9 @@ def main():
                     help="the states the segment step's (and budget step's) moves may set on a segment")
     ap.add_argument("--parallel-m", type=int, default=3,
                     help="with --budget: parallel events per add computed fully after the state-fraction pre-screen")
+    ap.add_argument("--cn-loss", choices=["fractions", "gaussian"], default="fractions",
+                    help="copy-number term: squared error on the state fractions (fractions) or the Gaussian on the observed "
+                         "mean copy numbers of copy_numbers.tsv (gaussian)")
     ap.add_argument("--json", type=str)
     a = ap.parse_args()
     nu = resolve_error_rate(a.read_error, a.instance)
@@ -1847,11 +2255,13 @@ def main():
                   cluster_sweep=a.cluster_sweep, prescreen_clusters=a.prescreen_clusters,
                   prescreen_cluster_keep=a.prescreen_cluster_keep, option_cache=a.option_cache,
                   recurrence=a.recurrence, segment_states=a.segment_states, budget=a.budget, m=a.parallel_m,
-                  budget_schedule=a.budget_schedule, doubling_events=a.doubling_events)
+                  budget_schedule=a.budget_schedule, doubling_events=a.doubling_events, cn_loss=a.cn_loss,
+                  transition_params=(tm.Params(**json.load(open(a.transition_params))) if a.transition_params else None),
+                  gamma_sym=a.gamma_sym)
     srch.stats["trunk"] = dict(mode=a.trunk, events=len(start_tree(bulk, a.trunk).cn[1]))
     srch.stats["doubling"] = a.doubling
     tt = true_tree(bulk, truth)
-    gt = score(bulk, tt, truth["u"], M=truth["M"], kappa=a.kappa, eps=a.eps, error_rate=nu)
+    gt = score(bulk, tt, truth["u"], M=truth["M"], kappa=a.kappa, eps=a.eps, error_rate=nu, cn_loss=a.cn_loss)
     # the true tree scored as the search scores trees (refitted multiplicities, with the prior)
     gt_fit = srch.scorer.score([_encode(tt)], [np.asarray(truth["u"], dtype=float)], srch.rounds, 100000)[0][0]
     k = tt.k if a.clones == "true" else int(a.clones)
@@ -1949,7 +2359,7 @@ def main():
                        doubling=a.doubling, trunk=a.trunk, growth_events=a.growth_events, prescreen_keep=a.prescreen_keep, prescreen_usage=a.prescreen_usage,
                        segment_step=a.segment_step, cluster_step=a.cluster_step, cluster_sweep=a.cluster_sweep,
                        prescreen_clusters=a.prescreen_clusters, prescreen_cluster_keep=a.prescreen_cluster_keep,
-                       option_cache=a.option_cache,
+                       option_cache=a.option_cache, cn_loss=a.cn_loss,
                        steps=srch.step_log,
                        move_filter=a.move_filter, stats=srch.stats,
                        tree=dict(parent=tree.parent, clusters=[sorted(x) for x in tree.clusters],
