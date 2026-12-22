@@ -68,9 +68,10 @@ def test_labels_stay_unique_and_moves_apply_by_descriptor_with_recurrence():
 
 def test_state_on_two_branches_survives_reattach_respawn_and_swap():
     """A tree with (s1, (1,0)) on two branches: a reattach, a clone removal (respawn) and an edge swap each give valid
-    trees whose clones carry the same events as before (the events travel with their clone)."""
+    trees whose clones carry the same events as before (the events travel with their clone; without
+    move_repair, which drops the ones left without effect)."""
     bulk = _hand_bulk()
-    srch = _search(bulk)
+    srch = _search(bulk, move_repair="off")
     S = bulk.num_segments
     t = _recurrent_hand_trees()[0]  # 0 -> 1 (C0, s0 (2,2)) -> 2 (C1, s1 (1,0)); 1 -> 3 (s1 (1,0), s2 (2,1))
     assert t.recurrent() == {(1, (1, 0)): [2, 3]}

@@ -681,7 +681,8 @@ class Search:
                  cluster_sweep="on", prescreen_clusters="off", prescreen_cluster_keep=50, option_cache="on",
                  recurrence="off", segment_states="called", budget=None, m=3, budget_schedule="fixed",
                  doubling_events="off", cn_loss="fractions", transition_params=None, gamma_sym="on", chat="data",
-                 precision=None, precision_mode="exact", vaf_cap=True):
+                 precision=None, precision_mode="exact", vaf_cap=True, move_repair="on", doubling_search="polish",
+                 doubling_top=3, doubling_except=3, doubling_lookahead=2, doubling_lookahead_kind=1):
         """Candidates are screened with one round of alternation and at most screen_iterations
         iterations of fastppm-CN per sample; the best screen * beam of a growth step (screen * 5
         when polishing) are scored fully.
@@ -711,6 +712,16 @@ class Search:
         cluster loss L_c at fixed usages (Scorer.prescreen_cluster_extensions; only L_c changes there) are screened.
         option_cache "on": the core caches the multiplicity option tables of the groups (cluster, segment) by what
         they depend on (Scorer.set_option_cache; the same losses).
+
+        move_repair "on": a move of the polish that leaves copy-number events without effect (an event that sets the state
+        its clone would have without it) loses those events (_repaired); "off": such a move is left out.
+
+        doubling_search "polish" (with doubling "on"): when a sweep of every move finds none, polishing tries a doubling
+        step (doubling_step): place, move, drop or push down a doubling, or put doublings in place of the copy-number
+        events that stand in for one, judged after the fixed-u steps, and in the final polish after a polish of the
+        changed tree (the look-ahead). In growth only the best kept tree of a step gets it. "off": doublings move only
+        like single events. doubling_top, doubling_except, doubling_lookahead, doubling_lookahead_kind: how many
+        candidates are followed up (see doubling_step).
 
         segment_step "on": copy-number events are placed by the segment step (segment_step()) instead of
         single-event moves. cluster_step "on": clusters are placed by the cluster step (cluster_step()) instead of
@@ -821,6 +832,14 @@ class Search:
         if doubling not in ("off", "on"):
             raise ValueError("doubling must be off/on")
         self.doubling = doubling == "on"
+        if move_repair not in ("off", "on") or doubling_search not in ("off", "polish"):
+            raise ValueError("move_repair must be off/on and doubling_search off/polish")
+        self.move_repair = move_repair == "on"
+        self.doubling_search = self.doubling and doubling_search == "polish"
+        self.doubling_top, self.doubling_except = int(doubling_top), int(doubling_except)
+        self.doubling_lookahead, self.doubling_lookahead_kind = int(doubling_lookahead), int(doubling_lookahead_kind)
+        if self.doubling_top < 1 or self.doubling_lookahead < 1 or min(self.doubling_except, self.doubling_lookahead_kind) < 0:
+            raise ValueError("doubling_top and doubling_lookahead must be >= 1, doubling_except and doubling_lookahead_kind >= 0")
         self.trunk = trunk
         if growth_events not in ("clusters", "all", "prescreen") or segment_step not in ("off", "on"):
             raise ValueError("growth_events must be clusters/all/prescreen and segment_step off/on")
@@ -910,6 +929,8 @@ class Search:
                                        seconds_pass=0.0, seconds_solve=0.0),
                           budget=dict(steps=0, passes=0, kept=0, forced=0, fallback=0, fallback_kept=0, seconds_pass=0.0,
                                       seconds_solve=0.0),
+                          repaired=0,
+                          doubling_step=dict(calls=0, candidates=0, refitted=0, polished=0, accepted=0, seconds=0.0),
                           filter=dict(checked=0, filtered=0, filtered_clone=0, filtered_event=0, current_violates=0,
                                       filtered_in_top=0, filtered_below_lower=0, filtered_chosen=0, seconds=0.0,
                                       best_filtered_rank=None, sweeps=[]))
@@ -1278,7 +1299,7 @@ class Search:
                     continue
                 tp = time.time()
                 r = self.polish(t, u, loss, lower, log=False, ctx="polish-grow", where=f"{kk} clones, tree {i + 1}",
-                                visited=visited if self.merge else None)
+                                visited=visited if self.merge else None, doubling_step=i == 0)
                 if r is None:  # merged into an earlier polish of this step
                     self.stats["merged"] += 1
                     continue
@@ -1349,7 +1370,7 @@ class Search:
                 continue
             if polish:
                 r = self.polish(t, u, loss, lower, log=False, ctx="polish-grow", where=f"{kk} clones, refill {tried}",
-                                visited=visited if self.merge else None)
+                                visited=visited if self.merge else None, doubling_step=False)
                 if r is None:
                     self.stats["merged"] += 1
                     continue
@@ -1381,7 +1402,19 @@ class Search:
         S = self.bulk.num_segments
         if not tree.valid(S, recurrence=self.recurrence):
             return False
+        if self.recurrence:  # valid has checked the rest
+            return True
         return all(tree.base_state(v, s, S) != b for v in range(1, tree.k) for s, b in tree.cn[v].items())
+
+    def _repaired(self, tree):
+        """`tree` without the copy-number events that set the state their clone has anyway (dropping one changes no
+        clone's state, so one pass finds them all); None if a clone is then left without events or the tree is still not
+        valid (a lost allele regained, two doublings on one path)."""
+        S = self.bulk.num_segments
+        cn = [{s: b for s, b in x.items() if v == 0 or tuple(tree.base_state(v, s, S)) != tuple(b)}
+              for v, x in enumerate(tree.cn)]
+        t = Tree(tree.parent, tree.clusters, cn, tree.dbl, tree.dev)
+        return t if not self._empty(t) and self._ok(t) else None
 
     def _clone_moves(self, tree, u):
         """Trees with the same number of clones, from moves of whole clones:
@@ -1401,8 +1434,8 @@ class Search:
         """(tree, usages, kind, descriptor, involved labels) of every valid move, without repeats. With the segment
         step on, the single-event moves are those of clusters and doublings only (the segment step places the
         copy-number events). With a budget, moves that give more than E events (a new doubling at E) are left out.
-        With recurrence, clone moves carry the clone's copy-number events (a move is left out if one of them no longer
-        changes its clone's state: _ok)."""
+        With recurrence, clone moves carry the clone's copy-number events. A move that leaves copy-number events without
+        effect loses them (move_repair "on") or is left out (_ok)."""
         S = self.bulk.num_segments
         events = self.events_of(tree)
         if self.segment_step_on:
@@ -1411,11 +1444,168 @@ class Search:
             events = [e for e in events if e[0] != "c"]
         cands = [(t, uu, "clone", d, inv) for d, t, uu, inv in mv.clone_moves(tree, u)]
         cands += [(t, uu, "event", d, inv) for d, t, uu, inv in mv.event_moves(tree, u, events, S, recurrence=self.recurrence)]
+        out = []
+        for c in _dedupe(cands):
+            if c[0].key() == tree.key():
+                continue
+            if not self._ok(c[0]):
+                t = self._repaired(c[0]) if self.move_repair else None
+                if t is None or t.key() == tree.key():
+                    continue
+                c = (t,) + c[1:]
+                self.stats["repaired"] += 1
+            out.append(c)
         if self.budget is not None and not self.doubling_events:  # doubling_events on: a doubling may be added at E
-            cands = [c for c in cands if c[0].num_events() <= self._E]
-        return [c for c in _dedupe(cands) if c[0].key() != tree.key() and self._ok(c[0])]
+            out = [c for c in out if c[0].num_events() <= self._E]
+        return _dedupe(out)
 
-    def polish(self, tree, u, loss, lower, max_sweeps=50, log=True, ctx="polish-final", where="", visited=None):
+    def _doubling_candidates(self, tree):
+        """[(tree, descriptor)] of the doubling changes of doubling_step, without repeats, each with the copy-number events
+        it leaves without effect dropped (_repaired); a change whose tree is not valid is left out. W: the clones whose
+        edge carries a doubling.
+          ("on", v)      a new doubling on clone v; the doublings above or below v are removed (one per path);
+          ("move", w, v) the doubling of w moved to v (doublings above or below v removed as for "on");
+          ("drop", w)    the doubling of w removed;
+          ("down", w)    the doubling of w replaced by one on every child of w;
+          ("events", x)  the copy-number events of x that set a segment to twice the state of x's parent removed, and a
+                         doubling placed on every child of x with none in its subtree: a doubling that the events of x
+                         stand in for, put on the branches below x;
+          ("except", y)  the subtree of y taken out of the doubling of w above it: that doubling replaced by one on every
+                         clone that hangs off the path from w to y (the events below y that undid it are dropped)."""
+        k, ch, st = tree.k, tree.children(), tree.states(self.bulk.num_segments)
+        below = [None] * k
+        for v in reversed(tree.preorder()):
+            below[v] = {v}.union(*(below[c] for c in ch[v]))
+        cur = frozenset(v for v in range(k) if tree.dbl[v] is not None)
+        out, seen = [], {tree.key()}
+
+        def add(on, desc, cn=None):
+            """The tree with doublings on the clones `on` and the copy-number events cn (None: those of tree)."""
+            if 0 in on or any(w != v and w in below[v] for v in on for w in on):
+                return
+            dbl = [None] * k
+            for j, v in enumerate(sorted(on)):
+                dbl[v] = j
+            t = self._repaired(Tree(tree.parent, tree.clusters, tree.cn if cn is None else cn, dbl, tree.dev))
+            if t is None or t.key() in seen:
+                return
+            seen.add(t.key())
+            out.append((t, desc))
+
+        for v in range(1, k):
+            if v in cur:
+                continue
+            rest = cur - {w for w in cur if w in below[v] or v in below[w]}
+            add(rest | {v}, ("on", v))
+            for w in sorted(rest):
+                add((rest - {w}) | {v}, ("move", w, v))
+        for w in sorted(cur):
+            add(cur - {w}, ("drop", w))
+            if ch[w]:
+                add((cur - {w}) | set(ch[w]), ("down", w))
+        for x in range(1, k):
+            if x in cur or not ch[x]:
+                continue
+            p = tree.parent[x]
+            twice = {s for s, b in tree.cn[x].items() if tuple(b) == (2 * st[s][p][0], 2 * st[s][p][1]) != tuple(st[s][p])}
+            if twice:
+                cn = [dict(y) for y in tree.cn]
+                cn[x] = {s: b for s, b in cn[x].items() if s not in twice}
+                add(cur | {c for c in ch[x] if not below[c] & cur}, ("events", x), cn)
+        for w in sorted(cur):
+            for y in sorted(below[w] - {w}):
+                path = [y]
+                while path[-1] != w:
+                    path.append(tree.parent[path[-1]])
+                side = {c for q in path[1:] for c in ch[q] if c not in path}
+                add((cur - {w}) | side, ("except", y))
+        if self.budget is not None and not self.doubling_events:
+            out = [c for c in out if c[0].num_events() <= self._E]
+        return out
+
+    def doubling_step(self, tree, u, loss, lower, where="", log=True, lookahead=False):
+        """The best change of the tree's doublings (_doubling_candidates), judged after the copy-number events are placed
+        again: a doubling changes the base state of every segment below it, so the loss of the changed tree as it is
+        says little. Returns (tree, u, loss, lower), or None if no change is below the lower bound of the current tree.
+
+        1. Every candidate is scored fully from u. Its loss after the fixed-u steps is predicted as that loss minus the
+           gain of one segment pass at its usages (_predicted).
+        2. The fixed-u steps are run for: the best doubling_top by the prediction, the best by the loss as it is, every
+           "events" candidate, and the best doubling_except "except" candidates by the prediction.
+        3. lookahead False (growth): the best of those trees is the result.
+           lookahead True (the final polish): the best doubling_lookahead of them, and the best doubling_lookahead_kind of
+           the "events" and of the "except" candidates, are polished (at most 20 moves, no doubling step); the best of
+           the polished trees is the result, since a doubling may pay off only once the clones below it have moved.
+
+        The counts of 2 and 3 are a limit on the running time, not derived from the model: a candidate that ranks below
+        them is not followed up, so a step that returns None does not show that no doubling change lowers the loss."""
+        t0 = time.time()
+        tree = self._with_dev(tree)
+        cands = self._doubling_candidates(tree)
+        if not cands:
+            return None
+        st = self.stats["doubling_step"]
+        st["calls"] += 1
+        st["candidates"] += len(cands)
+        res = self._map([(t, u) for t, _ in cands])
+        pred = self._predicted([t for t, _ in cands], res)
+        finite = [i for i in range(len(cands)) if np.isfinite(pred[i])]
+        by_pred = sorted(finite, key=lambda i: (pred[i], i))
+        order = by_pred[:self.doubling_top] + sorted(finite, key=lambda i: (res[i][0], i))[:1]
+        for kind, n in (("events", None), ("except", self.doubling_except)):
+            order += [i for i in by_pred if cands[i][1][0] == kind and i not in order][:n]
+        fit, tried, polished = {}, [], []
+        for i in dict.fromkeys(order):
+            fit[i] = self.fixed_u_steps(cands[i][0], res[i][2], res[i][0], res[i][1],
+                                        where=f"{where} doubling {cands[i][1]}".strip())[:4]
+            tried.append((cands[i][1], round(res[i][0] - loss, 1), round(pred[i] - loss, 1), round(fit[i][2] - loss, 1)))
+        st["refitted"] += len(fit)
+        if self._E is not None:  # a doubling added at E for which the budget step found no room
+            fit = {i: f for i, f in fit.items() if f[0].num_events() <= self._E}
+        by_fit = sorted(fit, key=lambda i: (fit[i][2], i))
+        best = fit[by_fit[0]] if by_fit else None
+        if lookahead and by_fit:
+            sel = by_fit[:self.doubling_lookahead]
+            for kind in ("events", "except"):
+                sel += [i for i in by_fit if cands[i][1][0] == kind and i not in sel][:self.doubling_lookahead_kind]
+            ctx = self._ctx
+            for i in sel:
+                r = self.polish(*fit[i], max_sweeps=20, log=False, ctx="polish-lookahead",
+                                where=f"{where} lookahead {cands[i][1]}".strip(), doubling_step=False)
+                polished.append((cands[i][1], round(fit[i][2] - loss, 1), round(r[2] - loss, 1), len(r[4])))
+                if r[2] < best[2]:
+                    best = r[:4]
+            st["polished"] += len(sel)
+            self._ctx = ctx
+            if self.reuse == "on":  # the polishes above closed the cache of the polish this step belongs to
+                self._cache = {}
+        accept = best is not None and best[2] < lower
+        st["accepted"] += int(accept)
+        st["seconds"] += time.time() - t0
+        if self.log:
+            head = "  doubling step" if log and not where else f"    {where} doubling step"
+            self.log(f"{head}: {len(cands)} candidates; (change, as it is, predicted, after the fixed-u steps) {tried}"
+                     + (f"; (change, after the fixed-u steps, after its polish, moves) {polished}" if lookahead else "")
+                     + f"{' accepted' if accept else ''}, {time.time() - t0:.1f}s")
+        return best if accept else None
+
+    def _predicted(self, trees, res):
+        """Per tree with full score res[i]: its loss minus the gain of one pass of the segment step under the transition
+        prior at its usages (without that prior: its loss)."""
+        out = [r[0] for r in res]
+        if not (self.tprior and self.segment_step_on):
+            return out
+        idx = [i for i, r in enumerate(res) if np.isfinite(r[0])]
+        if idx:
+            g = self.scorer.segment_tm_gains([_encode(trees[i]) for i in idx], [np.asarray(res[i][2], dtype=float) for i in idx],
+                                             self._states_for(self.segment_states), self.rounds, 1000, self.parallel_m,
+                                             self.segment_states == "wide")
+            for i, x in zip(idx, g.tolist()):
+                out[i] -= x
+        return out
+
+    def polish(self, tree, u, loss, lower, max_sweeps=50, log=True, ctx="polish-final", where="", visited=None,
+               doubling_step=True):
         """Apply the best of all clone moves and single-event moves while its loss is below
         the lower bound of the current tree (so the move certainly lowers the minimum of
         fastppm-CN, for the chosen multiplicities), at most max_sweeps moves. Returns
@@ -1435,6 +1625,9 @@ class Search:
         below the lower bound that involve other clones and events, each confirmed by a full score
         (_batch).
 
+        doubling_step True (with doubling_search "polish"): when a sweep of every move finds none, a doubling step is
+        tried (doubling_step(); with its look-ahead in the final polish only), and after an accepted one the sweeps go on.
+
         With `visited` (a set of tree keys, shared by the polishes of one growth step), the polish
         stops and returns None when its current tree is one an earlier polish of the step went
         through: from there it would most likely end where that polish ended, a tree the beam
@@ -1446,6 +1639,8 @@ class Search:
         if reuse:
             self._cache = {}
         done, store, full_next, prev, converged, sweep = [], {}, True, None, False, 0
+        doubling_step = doubling_step and self.doubling_search
+        lookahead = ctx == "polish-final"
         trail = []
         fs = self.stats["filter"]
         seg_key = None  # the tree the last fixed-u steps ended on
@@ -1532,6 +1727,12 @@ class Search:
                 if partial:
                     full_next = True
                     continue
+                r = self.doubling_step(tree, u, loss, lower, where=where, log=log, lookahead=lookahead) if doubling_step else None
+                if r is not None:
+                    tree, u, loss, lower = r
+                    done.append("doubling")
+                    store, full_next = {}, True
+                    continue
                 converged = True
                 break
             prev, prev_lower = tree, lower
@@ -1547,7 +1748,8 @@ class Search:
         self._cache = None
         if visited is not None:
             visited.update(trail)
-        if converged and reuse:
+        # (not when the final polish would do more: a doubling step, or one with look-ahead)
+        if converged and reuse and (not self.doubling_search or (doubling_step and lookahead)):
             self._local_opt[tree.key()] = np.array(u)
         return tree, u, loss, lower, done
 
@@ -2027,6 +2229,8 @@ class Search:
                 t2, u2 = mv.apply(tree, u, d, S)
             except (KeyError, ValueError, IndexError):
                 continue
+            if t2 is not None and self.move_repair and not self._ok(t2):
+                t2 = self._repaired(t2)
             if t2 is None or t2.key() == tree.key() or not self._ok(t2):
                 continue
             r2 = self._map([(t2, u2)])[0]
@@ -2208,6 +2412,21 @@ def main():
     ap.add_argument("--doubling", choices=["off", "on"], default="on",
                     help="growth may add a clone with a whole-genome doubling, and polishing moves, adds and drops "
                          "doublings (at most one on any path from the root)")
+    ap.add_argument("--move-repair", choices=["off", "on"], default="on",
+                    help="a polishing move that leaves copy-number events without effect loses those events (on) or is left "
+                         "out (off)")
+    ap.add_argument("--doubling-search", choices=["off", "polish"], default="polish",
+                    help="with --doubling on: when a polishing sweep finds no move, try to place, move, drop or push down "
+                         "a doubling, judged after the copy-number events are placed again (polish)")
+    ap.add_argument("--doubling-top", type=int, default=3,
+                    help="with --doubling-search polish: candidates whose copy-number events are placed again, by predicted loss")
+    ap.add_argument("--doubling-except", type=int, default=3,
+                    help="the same, additional candidates that take one subtree out of a doubling")
+    ap.add_argument("--doubling-lookahead", type=int, default=2,
+                    help="with --doubling-search polish: candidates polished before they are judged in the final polish")
+    ap.add_argument("--doubling-lookahead-kind", type=int, default=1,
+                    help="the same, additional candidates of each compound kind (doublings in place of events; one subtree "
+                         "taken out of a doubling)")
     ap.add_argument("--trunk", choices=["normal", "majority"], default="majority",
                     help="start tree: the tumor clone carries every cluster (normal) and, for every segment, a "
                          "copy-number event to its state of largest mean call over the samples unless (1,1) (majority)")
@@ -2275,7 +2494,9 @@ def main():
                   recurrence=a.recurrence, segment_states=a.segment_states, budget=a.budget, m=a.parallel_m,
                   budget_schedule=a.budget_schedule, doubling_events=a.doubling_events, cn_loss=a.cn_loss,
                   transition_params=(tm.Params(**json.load(open(a.transition_params))) if a.transition_params else None),
-                  gamma_sym=a.gamma_sym, vaf_cap=a.vaf_cap == "on")
+                  gamma_sym=a.gamma_sym, vaf_cap=a.vaf_cap == "on", move_repair=a.move_repair,
+                  doubling_search=a.doubling_search, doubling_top=a.doubling_top, doubling_except=a.doubling_except,
+                  doubling_lookahead=a.doubling_lookahead, doubling_lookahead_kind=a.doubling_lookahead_kind)
     srch.stats["trunk"] = dict(mode=a.trunk, events=len(start_tree(bulk, a.trunk).cn[1]))
     srch.stats["doubling"] = a.doubling
     tt = true_tree(bulk, truth)
@@ -2350,6 +2571,10 @@ def main():
               f"fallbacks keeping {g['fallback_kept']} {name} changes, {g['proposed']} {name} changes proposed, "
               f"{g['emptied']} reverted for an empty clone; {g['seconds_pass']:.1f}s in passes, "
               f"{g['seconds_solve']:.1f}s in full scores")
+    if srch.doubling_search:
+        g = st["doubling_step"]
+        print(f"  doubling step: {g['calls']} steps, {g['candidates']} candidates, {g['refitted']} with events placed again, "
+              f"{g['polished']} polished, {g['accepted']} accepted, {g['seconds']:.1f}s; {st['repaired']} moves repaired")
     if srch.batch_accept:
         b = st["batch"]
         print(f"  batch acceptance: {b['kept']} extra moves kept of {b['tried']} tried, in {b['sweeps']} sweeps")
@@ -2374,7 +2599,9 @@ def main():
                        polish_reuse=a.polish_reuse, reuse_top=a.reuse_top, reuse_scope=a.reuse_scope, polish_merge=a.polish_merge,
                        polish_growth=a.polish_growth, final_polish=a.final_polish, beam_refill=a.beam_refill,
                        merge_rows=a.merge_rows, screen_iterations=a.screen_iterations, warm_state=a.warm_state,
-                       kappa_reuse=a.kappa_reuse, batch_accept=a.batch_accept, read_error=a.read_error, error_rate=nu, vaf_cap=a.vaf_cap,
+                       kappa_reuse=a.kappa_reuse, batch_accept=a.batch_accept, read_error=a.read_error, error_rate=nu, vaf_cap=a.vaf_cap, move_repair=a.move_repair,
+                       doubling_search=a.doubling_search, doubling_top=a.doubling_top, doubling_except=a.doubling_except,
+                       doubling_lookahead=a.doubling_lookahead, doubling_lookahead_kind=a.doubling_lookahead_kind,
                        doubling=a.doubling, trunk=a.trunk, growth_events=a.growth_events, prescreen_keep=a.prescreen_keep, prescreen_usage=a.prescreen_usage,
                        segment_step=a.segment_step, cluster_step=a.cluster_step, cluster_sweep=a.cluster_sweep,
                        prescreen_clusters=a.prescreen_clusters, prescreen_cluster_keep=a.prescreen_cluster_keep,

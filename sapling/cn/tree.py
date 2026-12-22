@@ -130,11 +130,16 @@ class Tree:
 
         recurrence: a copy-number event (s, B) may be placed on several edges (different branches, or again on
         one path after s left B); every copy-number event must change the state of its clone (with or without
-        doublings), and the doubling rules stay."""
+        doublings), and the doubling rules stay.
+
+        A clone with a doubling and no cluster must differ from its parent on some segment (doubling_events: its
+        copy-number events may undo the doubling); fastppm-CN has no usage for a clone equal to its parent."""
         st = self.states(num_segments)
         for v in range(1, self.k):
+            p, t = self.parent[v], 2 if self.dbl[v] is not None else 1  # base_state(v, s), inline
             for s in self.cn[v]:
-                (a0, b0), (a1, b1) = self.base_state(v, s, num_segments), st[s][v]
+                (a0, b0), (a1, b1) = st[s][p], st[s][v]
+                a0, b0 = t * a0, t * b0
                 if (a0 == 0 and a1 > 0) or (b0 == 0 and b1 > 0):
                     return False
                 if recurrence and (a0, b0) == st[s][v]:
@@ -148,6 +153,9 @@ class Tree:
                 if (self.cn[v] and not self.dev) or reg[self.parent[v]] is not None or d in ids:
                     return False
                 ids.add(d)
+                # copy-number events that undo the doubling on every segment, and no SNVs: the clone is its parent
+                if self.cn[v] and not self.clusters[v] and all(x[v] == x[self.parent[v]] for x in st):
+                    return False
             for s, b in self.cn[v].items():
                 key = (s, b, reg[v])
                 if (key in seen and not recurrence) or self.base_state(v, s, num_segments) == b:
