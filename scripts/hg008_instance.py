@@ -33,7 +33,7 @@ after the structural filters (multi-allelic, outside every block, zero depth):
      absent, at or above the floor (in every cell of the colony; >= 1 of 2 copies even after a doubling), or
      private-late in exactly one colony, so i is dropped if intermediate in >= 2 colonies. A real SNV is intermediate
      in a colony with probability <= a, so in >= 2 of the 8 with probability <= C(8,2) a^2; a = sqrt(alpha / (C(8,2)
-     N)), N the SNVs with a clonal call in >= 2 colonies (Bonferroni over SNVs for the joint event).
+     N)), N the SNVs with a clonal call in >= 2 colonies (Bonferroni over SNVs for the joint event); skipped with a note if N = 0.
   3b. pooled over colonies: the colonies with a clonal call whose reads reject the floor (P(V <= v | d, p0) < a, a and
      p0 as in 3) minus the one with the largest v / d (a real SNV may be private-late in one colony) hold only read
      errors for a real SNV; drop i if P(V >= sum v | sum d, ν) < alpha / N, N the SNVs with a non-empty pool.
@@ -149,7 +149,7 @@ def binom_filters(a, step, keep_now, nrm, V, D, bcl, mu, keys):
     tested = k & (ncl >= 2)
     N = int(tested.sum())
     C8 = len(COLONIES) * (len(COLONIES) - 1) // 2
-    a3 = float(np.sqrt(a.alpha / (C8 * N)))
+    a3 = float(np.sqrt(a.alpha / (C8 * N))) if N else 0.0  # N = 0: nothing to test (level 0: no test rejects)
     Vc, Dc = V[:, cidx], D[:, cidx]
     p0 = nu + (1 - 2 * nu) * 0.5 / np.where(copies > 0, copies, 1)
     not_absent = binom.sf(Vc - 1, Dc, nu) < a3
@@ -160,20 +160,23 @@ def binom_filters(a, step, keep_now, nrm, V, D, bcl, mu, keys):
     tab["n_clonal_colonies"], tab["n_intermediate_colonies"] = ncl, ninter
     tab["n_admixed_skipped"] = (k[:, None] & ~clonal & (Vc > 0)).sum(1)
     tab["intermediate"] = ["".join("1" if x else "0" for x in r) for r in inter]
-    print(f"  rule 3: SNVs tested (clonal call in >= 2 colonies) N = {N}; per-colony level "
-          f"a = sqrt({a.alpha} / ({C8} N)) = {a3:.3e}; (SNV, colony) pairs with variant reads skipped as admixed "
-          f"{int(skipped.sum())}; intermediate in exactly 1 colony {int((tested & (ninter == 1)).sum())}")
-    for cp in (1, 2, 3, 4):
-        q0 = nu + (1 - 2 * nu) * 0.5 / cp
-        th = []
-        for d in (30, 60, 100, 150, 200):
-            v = np.arange(d + 1)
-            ok = (binom.sf(v - 1, d, nu) < a3) & (binom.cdf(v, d, q0) < a3)
-            th.append(f"d={d}: {v[ok].min()}-{v[ok].max()}" if ok.any() else f"d={d}: none")
-        print(f"    intermediate read counts at x+y={cp}: " + ", ".join(th))
-    bad = tested & (ninter >= 2)
-    tab.loc[k & bad, "drop"] = "intermediate"
-    step(f"intermediate in >= 2 colonies (per-colony level {a3:.2e})", bad)
+    if N == 0:
+        print("  rule 3 skipped: no SNV has a clonal call in >= 2 colonies (N = 0); rule 3b then has no SNV to test either")
+    else:
+        print(f"  rule 3: SNVs tested (clonal call in >= 2 colonies) N = {N}; per-colony level "
+              f"a = sqrt({a.alpha} / ({C8} N)) = {a3:.3e}; (SNV, colony) pairs with variant reads skipped as admixed "
+              f"{int(skipped.sum())}; intermediate in exactly 1 colony {int((tested & (ninter == 1)).sum())}")
+        for cp in (1, 2, 3, 4):
+            q0 = nu + (1 - 2 * nu) * 0.5 / cp
+            th = []
+            for d in (30, 60, 100, 150, 200):
+                v = np.arange(d + 1)
+                ok = (binom.sf(v - 1, d, nu) < a3) & (binom.cdf(v, d, q0) < a3)
+                th.append(f"d={d}: {v[ok].min()}-{v[ok].max()}" if ok.any() else f"d={d}: none")
+            print(f"    intermediate read counts at x+y={cp}: " + ", ".join(th))
+        bad = tested & (ninter >= 2)
+        tab.loc[k & bad, "drop"] = "intermediate"
+        step(f"intermediate in >= 2 colonies (per-colony level {a3:.2e})", bad)
     # rule 3b: pooled sub-floor colonies, without the one with the largest VAF
     k = keep_now()
     sub = k[:, None] & clonal & below_floor
@@ -218,6 +221,8 @@ def main():
     ap.add_argument("--state-trees", default=None,
                     help="DeCiFer state-tree file: drop the SNVs of segments whose state set has no state tree")
     a = ap.parse_args()
+    if a.snv_filter == "binom" and a.noise is None:
+        ap.error("--snv-filter binom needs --noise (JSON with error_rate, scripts/hg008_noise.py)")
     root = Path(a.decifer2)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
