@@ -144,8 +144,8 @@ class Tree:
                     return False
                 if recurrence and (a0, b0) == st[s][v]:
                     return False
-        if not self.has_doubling:
-            return True
+        if not self.has_doubling:  # one region; a dropped doubling can leave the same event on two edges
+            return recurrence or not self.has_recurrence()
         reg, ids, seen = self.region(), set(), set()
         for v in range(1, self.k):
             d = self.dbl[v]
