@@ -409,9 +409,19 @@ public:
         if (variant.ndim() != 2 || variant.shape(0) != n_ || total.ndim() != 2 || total.shape(0) != n_ || cluster.size() != n_)
             throw std::invalid_argument("variant and total must be (SNVs x samples), cluster one entry per SNV");
         P_ = variant.shape(1);
+        if (P_ == 0) throw std::invalid_argument("variant and total need at least one sample");
         if (total.shape(1) != P_ || static_cast<int>(calls_.size()) != P_ || static_cast<int>(chat_.size()) != P_ || static_cast<int>(weight_.size()) != P_)
             throw std::invalid_argument("every input needs one entry per sample");
         S_ = calls_[0].size();
+        for (int p = 0; p < P_; ++p)
+            if (static_cast<int>(calls_[p].size()) != S_ || static_cast<int>(chat_[p].size()) != S_ || static_cast<int>(weight_[p].size()) != S_)
+                throw std::invalid_argument("calls, mean_copy_number and segment_weight need one entry per segment in every sample");
+        for (int i = 0; i < n_; ++i) {
+            if (seg.data()[i] < 0 || seg.data()[i] >= S_)
+                throw std::invalid_argument("segment " + std::to_string(seg.data()[i]) + " of SNV " + std::to_string(i) + " is out of range");
+            if (cluster.data()[i] < 0)
+                throw std::invalid_argument("cluster " + std::to_string(cluster.data()[i]) + " of SNV " + std::to_string(i) + " is negative");
+        }
         if (cn_loss != "fractions" && cn_loss != "gaussian") throw std::invalid_argument("cn_loss must be 'fractions' or 'gaussian'");
         gauss_ = cn_loss == "gaussian";
         if (gauss_) set_copy_numbers(copy_numbers);
@@ -734,6 +744,7 @@ public:
             auto [s, x, y, from, region] = items[it];
             if (s < 0 || s >= S_) throw std::invalid_argument("prescreen: segment out of range");
             std::vector<State> ev = seg_config(tr, s);
+            if (from >= k) throw std::invalid_argument("prescreen: clone `from` out of range");
             if (from >= 0) {
                 if (ev[from] != State{x, y}) throw std::invalid_argument("prescreen: the event is not on clone `from`");
                 const int others = static_cast<int>(tr.clusters[from].size()) + static_cast<int>(tr.cn[from].size()) - 1 + (tr.dbl[from] ? 1 : 0);
@@ -991,6 +1002,7 @@ public:
         if (!tp_set_) throw std::invalid_argument("log_prior: set_transition first");
         auto& [par, cl, cn, db] = tree;
         const Tree tr{par, cl, cn, db};
+        check_tree(tr);
         const SegTree ctx = seg_tree(tr);
         std::vector<std::vector<State>> st;
         std::vector<std::vector<char>> change;
@@ -1256,6 +1268,28 @@ public:
 
 private:
 
+    // the entries of a tree given from Python: sizes, a parent array rooted at 0, clusters and segments in range
+    void check_tree(const Tree& tr) const {
+        const int k = tr.parent.size(), C = groups_.size();
+        if (k == 0 || static_cast<int>(tr.clusters.size()) != k || static_cast<int>(tr.cn.size()) != k || static_cast<int>(tr.dbl.size()) != k)
+            throw std::invalid_argument("clusters, cn and doubling flags need one entry per clone");
+        for (int v = 1; v < k; ++v)
+            if (tr.parent[v] < 0 || tr.parent[v] >= k)
+                throw std::invalid_argument("parent " + std::to_string(tr.parent[v]) + " of clone " + std::to_string(v) + " is out of range");
+        for (int v = 1; v < k; ++v) {
+            int x = v;
+            for (int j = 0; j < k && x != 0; ++j) x = tr.parent[x];
+            if (x != 0) throw std::invalid_argument("parent array is not a tree rooted at 0");
+        }
+        for (int v = 0; v < k; ++v) {
+            for (int c : tr.clusters[v])
+                if (c < 0 || c >= C) throw std::invalid_argument("cluster " + std::to_string(c) + " of clone " + std::to_string(v) + " is out of range");
+            for (auto [s, x, y] : tr.cn[v])
+                if (s < 0 || s >= S_)
+                    throw std::invalid_argument("segment " + std::to_string(s) + " of an event of clone " + std::to_string(v) + " is out of range");
+        }
+    }
+
     void read_trees(const std::vector<TreeArg>& trees, const std::vector<py::array_t<double, py::array::c_style | py::array::forcecast>>& u0,
                     std::vector<Tree>& ts, std::vector<std::vector<std::vector<double>>>& us) const {
         const int T = trees.size();
@@ -1266,8 +1300,7 @@ private:
             auto& [par, cl, cn, db] = trees[t];
             ts[t] = Tree{par, cl, cn, db};
             const int k = par.size();
-            if (static_cast<int>(cl.size()) != k || static_cast<int>(cn.size()) != k || static_cast<int>(db.size()) != k)
-                throw std::invalid_argument("clusters, cn and doubling flags need one entry per clone");
+            check_tree(ts[t]);
             if (u0[t].ndim() != 2 || u0[t].shape(0) != P_ || u0[t].shape(1) != k) throw std::invalid_argument("u0 must be (samples x clones)");
             us[t].assign(P_, std::vector<double>(k));
             for (int p = 0; p < P_; ++p)
