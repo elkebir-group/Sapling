@@ -1934,11 +1934,18 @@ class Search:
 
     def em_update(self, tree, where=""):
         """Hard EM: the parameters re-estimated from the counts on `tree` (transition.estimate; gamma_sym), set on the
-        scorer, logged. Returns the new transition.Params."""
+        scorer, logged. Returns the new transition.Params. If they changed, the losses kept under the old ones are dropped:
+        the scored trees of polish (_cache) and the local optima (_local_opt, which let the final polish be skipped). Kept
+        are _kappa (the penalty factors come from the rows of the solve; -log P is a constant there) and the core's option
+        tables (functions of the states alone)."""
         c = tm.counts(tree, self.bulk.num_segments)
         old, new = self.tparams, tm.estimate(c, self.gamma_sym)
         self.tparams = new
         self.scorer.set_transition(True, *new.tuple())
+        if new != old:
+            self._local_opt = {}
+            if self._cache is not None:
+                self._cache = {}
         self.tm_params_log = getattr(self, "tm_params_log", [])
         self.tm_params_log.append(dict(where=where, counts=c, params=new.as_dict(), time=time.time()))
         if self.log:
