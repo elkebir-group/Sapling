@@ -119,12 +119,16 @@ def _clip(x):
 def estimate(c, gamma_sym=True):
     """Params from counts(): gamma_plus = n_plus / n, gamma_minus = n_minus / n (gamma_sym: both (n_plus + n_minus) /
     (2 n)), xi = 1 - (n_plus + n_minus) / sum |delta|, gamma_d = |W| / eligible edges; each clipped to
-    [FLOOR, 1 - FLOOR]."""
+    [FLOOR, 1 - FLOOR], and gamma_plus + gamma_minus to at most 1 - FLOOR."""
     n, npl, nmi = c["n"], c["n_plus"], c["n_minus"]
     if gamma_sym:
         gp = gm = (npl + nmi) / (2.0 * n) if n else 0.0
     else:
         gp, gm = (npl / n, nmi / n) if n else (0.0, 0.0)
+    gp, gm = _clip(gp), _clip(gm)
+    if gp + gm > 1.0 - FLOOR:  # every copy number changes on every edge (small trees): Q(a | a) must stay positive
+        x = (1.0 - FLOOR) / (gp + gm)
+        gp, gm = gp * x, gm * x
     xi = 1.0 - (npl + nmi) / c["abs_delta"] if c["abs_delta"] else 0.0
     gd = c["doublings"] / c["eligible"] if c["eligible"] else 0.0
-    return Params(_clip(gp), _clip(gm), _clip(xi), _clip(gd))
+    return Params(gp, gm, _clip(xi), _clip(gd))

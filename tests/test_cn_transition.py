@@ -272,6 +272,16 @@ def test_count_estimates_of_a_hand_tree():
     assert z.gamma_plus == tm.FLOOR and z.gamma_d == tm.FLOOR
 
 
+def test_estimates_stay_valid_when_every_copy_number_changes():
+    """n_plus + n_minus = n (e.g. two clones, the second with a gain or loss of both copy numbers on every segment): the
+    rates are scaled to a sum below 1, so that the core accepts them."""
+    c = dict(n=8, n_plus=8, n_minus=0, abs_delta=8, doublings=0, eligible=1)
+    for sym in (True, False):
+        p = tm.estimate(c, gamma_sym=sym)
+        assert p.gamma_plus > 0 and p.gamma_minus > 0 and p.gamma_plus + p.gamma_minus < 1
+        _scorer(_hand_bulk(), prm=p)
+
+
 def test_search_with_the_transition_prior():
     from sapling.cn.grow import Search, _encode
     hb = _hand_bulk()
