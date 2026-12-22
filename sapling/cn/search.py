@@ -132,7 +132,7 @@ class Search:
             if not kept:
                 raise RuntimeError(f"no valid tree with {kk} clones")
             beam = [self._absorb(t, u, loss, lower, kk - 1) for t, u, loss, lower in kept]
-            beam = sorted(_dedupe(beam), key=lambda b: b[2])
+            beam = _dedupe(sorted(beam, key=lambda b: b[2]))  # of equal trees, the one of least loss
             if self.log:
                 self.log(f"  {kk} clones: {len(cands)} candidates, best {beam[0][2]:.1f}, {time.time() - start:.1f}s")
         return beam

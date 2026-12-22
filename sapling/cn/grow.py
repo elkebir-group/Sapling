@@ -671,6 +671,7 @@ def start_tree(bulk, trunk="majority"):
 
 
 def _dedupe(items, tree_of=lambda x: x[0]):
+    """The first item of every distinct tree (Tree.key), in order. Items with a loss: sort them by it first."""
     seen, out = set(), []
     for x in items:
         key = tree_of(x).key()
@@ -1332,7 +1333,7 @@ class Search:
                 self.stats["dup_polish"][0] += 1
                 self.stats["dup_polish"][1] += int(dup)
                 self.stats["dup_polish"][2] += (time.time() - tp) if dup else 0.0
-            beam = _dedupe(beam)
+            beam = _dedupe(sorted(beam, key=lambda b: b[2]))  # of equal trees, the one of least loss
             if self.budget is not None:  # a tree left above E (no valid removal: budget_step's "over") leaves the beam
                 over = [b for b in beam if b[0].num_events() > self._E]
                 if over and self.log:
@@ -1369,7 +1370,15 @@ class Search:
         extensions not used yet: first the fully scored ones by their full loss, then the next ones
         by screen rank, fully scored a few at a time. With polish, each is polished (merge applies:
         one that merges, or ends on a tree already in the beam, is dropped). At most screen * beam
-        extensions are tried. Returns (tried, added)."""
+        extensions are tried. A tree already in the beam takes the place of its entry if its loss is
+        lower. Returns (tried, added)."""
+        def known(e):
+            if e[0].key() not in keys:
+                return False
+            i = next(i for i, b in enumerate(beam) if b[0].key() == e[0].key())
+            if e[2] < beam[i][2]:
+                beam[i] = e
+            return True
         keys = {b[0].key() for b in beam}
         cap = self.screen * self.beam
         pool = [(t, r[2], r[0], r[1]) for (t, _), r in ranked[n_kept:] if np.isfinite(r[0])]
@@ -1388,7 +1397,7 @@ class Search:
                 continue
             t, u, loss, lower = pool.pop(0)
             tried += 1
-            if t.key() in keys:
+            if known((t, u, loss, lower)):
                 continue
             if polish:
                 r = self.polish(t, u, loss, lower, log=False, ctx="polish-grow", where=f"{kk} clones, refill {tried}",
@@ -1397,7 +1406,7 @@ class Search:
                     self.stats["merged"] += 1
                     continue
                 t, u, loss, lower = r[:4]
-                if t.key() in keys:
+                if known((t, u, loss, lower)):
                     continue
             beam.append((t, u, loss, lower))
             keys.add(t.key())
