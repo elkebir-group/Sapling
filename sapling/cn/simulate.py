@@ -4,7 +4,7 @@
 
 Every edge that changes the copy number of some segment but has no SNV arising on it gets
 a new cluster of SNVs (by default the median size of the existing clusters). Each new SNV
-lies on a uniformly random segment, arises after the change on its edge on one copy of an
+lies on a uniformly random segment (of those with copies left at the clone), arises after the change on its edge on one copy of an
 allele (chosen in proportion to its copies), and is propagated down the tree with
 clonesim's rules: if every copy of the mutated allele carries the SNV, so do all copies in
 the child; an amplification of the mutated allele adds every new copy to the mutated
@@ -64,11 +64,14 @@ def add_clusters(src, dst, seed=0, size=None):
     next_m, next_c = max(snvs) + 1, max(snv_cl.values()) + 1
     added = []
     for w in cn_edges:
+        present = [s for s in segments if sum(state[(w, s)]) > 0]  # an SNV needs a copy to arise on
+        if not present:
+            raise ValueError(f"clone {w} has no copies left on any segment: no SNV can arise on its edge")
         for _ in range(size):
-            m, s = next_m, int(rng.choice(segments))
+            m, s = next_m, int(rng.choice(present))
             next_m += 1
             x, y = state[(w, s)]
-            h = 0 if rng.random() < x / (x + y) else 1  # assumes x + y > 0 on the edge into w
+            h = 0 if rng.random() < x / (x + y) else 1
             for v in nodes:
                 cnt[(v, m)] = (0, 0)
             cnt[(w, m)] = (1, 0) if h == 0 else (0, 1)
