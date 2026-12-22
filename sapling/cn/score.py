@@ -6,8 +6,7 @@ copy-number calls of every segment. The copy counts of each SNV are chosen per S
 """
 import numpy as np
 
-import fastppm
-
+from ._fastppm import fastppm
 from .data import NORMAL
 
 

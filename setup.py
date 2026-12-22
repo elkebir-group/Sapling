@@ -8,6 +8,7 @@ setup(
         "numpy",
         "pandas",
         "tqdm",
+        "scipy",
     ],
     entry_points={
         "console_scripts": [

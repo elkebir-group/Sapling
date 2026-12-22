@@ -46,9 +46,13 @@ import time
 
 import numpy as np
 
-import fastppm
-
-from . import _core, moves as mv
+from ._fastppm import fastppm
+try:
+    from . import _core
+except ImportError as e:
+    raise ImportError("Sapling-CN needs its compiled core sapling.cn._core, built from cpp/ with cmake for this Python "
+                      f"(sapling/cn/README.md, Setup): {e}") from e
+from . import moves as mv
 from .data import NORMAL, load_bulk, load_truth
 from .filter import FrequencyFilter, prevalence_bounds
 from .run import ancestor_agreement, fmt, relations

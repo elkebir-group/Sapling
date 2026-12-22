@@ -25,6 +25,7 @@ Sapling requires the following python packages:
 * numpy
 * pandas
 * tqdm
+* scipy (Sapling-CN)
 * one of [cvxopt](https://cvxopt.org)/[gurobipy](https://pypi.org/project/gurobipy/)/[fastppm](https://github.com/elkebir-group/fastppm) (recommended)
 
 If you choose to use [fastppm](https://github.com/elkebir-group/fastppm), please make sure that the corresponding python library is installed in `$PYTHONPATH`. This includes the current directory. For example:
@@ -33,6 +34,13 @@ If you choose to use [fastppm](https://github.com/elkebir-group/fastppm), please
 ls -alFh fastppm*
 lrwxr-xr-x 1 user 72 Jan 28 14:33 fastppm.cpython-311-darwin.so -> <fastppm>/build/src/fastppm.cpython-311-darwin.so*
 ```
+
+### Sapling-CN
+
+`sapling.cn` (clone trees from SNV read counts and copy numbers) needs two compiled parts that `pip install` does not build: the Python module of the copy-number branch of fastppm, and its scoring core `sapling.cn._core`, built with CMake from `cpp/`.
+A wheel of this repository holds the Python files of `sapling.cn` only.
+[sapling/cn/README.md](sapling/cn/README.md) says how to build them and run it from a checkout (`python -m sapling.cn.grow`).
+The `sapling` command does not use them.
 
 ## I/O Format
 

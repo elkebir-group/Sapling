@@ -17,8 +17,7 @@ when a round no longer lowers the loss by more than the tolerance.
 """
 import numpy as np
 
-import fastppm
-
+from ._fastppm import fastppm
 from .data import NORMAL
 from .tree import snv_options
 

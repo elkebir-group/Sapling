@@ -26,7 +26,10 @@ cmake .. -DCMAKE_BUILD_TYPE=Release -DSPDLOG_USE_STD_FORMAT=ON
 make -j8 fastppm
 ```
 
-Python needs numpy, and graphviz (`dot`) draws the trees.
+`pip install` builds neither of the two; the core is found where the build writes it, so run Sapling-CN from a checkout (or `pip install -e .`).
+Without one of them `sapling.cn.grow` stops with an ImportError that says which is missing; the core and `fastppm` must be built for the Python that runs them.
+
+Python needs numpy and scipy, and graphviz (`dot`) draws the trees.
 
 ## Input
 
