@@ -412,13 +412,30 @@ def _rising(x, m):
     return out
 
 
+# The limits of the C++ core's transition() (exact 128-bit products): a copy-number event may set an allele to at most
+# MAX_COPIES copies, from at most MAX_START (above 30 only below a doubling, or below an event that no SNV passes).
+MAX_COPIES, MAX_START = 30, 200
+
+
+def beyond_limit(st, ch, parent, w, doubled=None):
+    """Whether a copy-number event on the edge into w or on an edge below it changes an allele of the segment beyond the
+    limits (MAX_COPIES, MAX_START): the SNVs that arise on the edge into w then have no option, and the tree has infinite
+    loss (grow.snv_groups; the C++ core's Options::beyond_limit). A doubling alone is no such change: every mutated count
+    doubles exactly, so it may lead above MAX_COPIES."""
+    t = 2 if doubled is not None and doubled[w] else 1
+    if any(t * a != b and (b > MAX_COPIES or t * a > MAX_START) for a, b in zip(st[parent[w]], st[w])):
+        return True
+    return any(beyond_limit(st, ch, parent, y, doubled) for y in ch[w])
+
+
 def transition(n, n2, k, k2, dbl=False):
     """P(k2 | k): the probability that an allele with k mutated of n copies has k2 mutated of
     n2 copies after a copy-number event (the prior on mutated copy numbers, step 3). A loss
     keeps a uniformly random subset of the copies (hypergeometric); a gain duplicates random
     existing copies one at a time (Polya urn, beta-binomial); 0 is terminal. Across a doubling
     (dbl, n2 = 2n) every copy is duplicated: k2 = 2k with probability 1. The exact fraction
-    num / den is returned as float(num) / float(den), as the C++ core computes it."""
+    num / den is returned as float(num) / float(den), as the C++ core computes it. No limit on the copies here; the
+    scores (grow.score and the core) use it within the limits of beyond_limit."""
     if dbl:
         return 1.0 if k2 == 2 * k else 0.0
     if k == 0 or n2 == n:

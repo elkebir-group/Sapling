@@ -205,6 +205,12 @@ An l20 tree (28 clones) takes about 8 minutes at beam 5 with the earlier absorb 
   The loss keeps falling as clones are added, so it cannot choose it.
   The marginal likelihood with the usages integrated out (Laplace approximation with a correction for usages at 0) peaks at 14 clones on l10s45, against 16 in the true tree.
 - The copy-number term is a weighted squared error, not a likelihood, and its weight sets how much an extra clone is penalized in the marginal likelihood.
+- A copy-number event may set an allele to at most 30 copies: the prior on mutated copy numbers is computed with exact 128-bit products, which larger numbers overflow (the gains of the transition matrix stop at 30 copies too).
+  A tree with an event to more copies, on the edge of an SNV cluster with SNVs on the segment or below it, has infinite loss, like an invalid tree, with every `--prior` (`none` included: the multiplicities come from the same tables); the other trees of the batch are scored as usual.
+  With `--prior none` and `copy` such an event has a finite loss where no SNV passes it (above or beside every cluster with SNVs on the segment); with `transition` a gain above 30 copies has infinite loss anywhere.
+  A doubling may lead above 30 copies (every mutated copy number doubles exactly), and an event below it may lower them, but not to a number still above 30.
+  An event that starts from more than 200 copies is beyond the limit too.
+  If the start tree has such an event (`--trunk majority` with a majority state above 30 copies), the search stops at once and names the segment and the state.
 - The multiplicity options are capped at 256 per cluster and segment, which could matter in deep subtrees.
 - SNV clusters come from the simulation.
   Placing single SNVs on the true tree puts only 55–93% on their true edge, so inferring clusters needs to pool SNVs.

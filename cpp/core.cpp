@@ -120,13 +120,18 @@ Big rising(int x, int m) {
     return out;
 }
 
+// The limits of transition(): a copy-number event may set an allele to at most MAX_COPIES copies, from at most MAX_START
+// (above 30 only below a doubling, or below an event that no SNV passes); then every product below fits 128 bits. A tree
+// with an event beyond them has no option for the SNVs that pass it (Options::beyond_limit), so its loss is infinite.
+constexpr int MAX_COPIES = 30, MAX_START = 200;
+
 // Port of sapling.cn.tree.transition: P(k2 | k) for an allele going from n to n2 copies with k
 // mutated (hypergeometric for a loss, Polya urn for a gain, 0 terminal), as double(num) / double(den).
 // Across a doubling (dbl): k2 = 2k with probability 1.
 double transition(int n, int n2, int k, int k2, bool dbl) {
     if (dbl) return k2 == 2 * k ? 1.0 : 0.0;
     if (k == 0 || n2 == n) return k2 == k ? 1.0 : 0.0;
-    if (n2 > 30) throw std::invalid_argument("copy numbers above 30 are not supported by the prior");
+    if (n2 > MAX_COPIES || n > MAX_START) throw std::logic_error("transition beyond its limits");  // see beyond_limit
     Big num, den;
     if (n2 < n) {
         num = comb(k, k2) * comb(n - k, n2 - k2);
@@ -194,6 +199,19 @@ struct Options {
         return transition(allele(st[x], h), allele(st[y], h), k, k2, dbl[y] != 0);
     }
 
+    // Whether an event on the edge into w or on an edge below it changes an allele beyond the limits of transition()
+    // (port of sapling.cn.tree.beyond_limit). A doubling alone is no such change: every count doubles exactly.
+    bool beyond_limit(const std::vector<int>& parent, int w) const {
+        const int t = dbl[w] ? 2 : 1;
+        for (int h = 0; h < 2; ++h) {
+            const int a = t * allele(st[parent[w]], h), b = allele(st[w], h);
+            if (a != b && (b > MAX_COPIES || a > MAX_START)) return true;
+        }
+        for (int y : ch[w])
+            if (beyond_limit(parent, y)) return true;
+        return false;
+    }
+
     // assignments for the strict subtree of x, given c mutated copies of allele h at x
     std::vector<Assign> below(int h, int x, int c) const {
         std::vector<std::vector<Assign>> per_child;
@@ -225,10 +243,12 @@ struct Options {
         return res;
     }
 
-    // multiplicity vectors (over the clones) of an SNV introduced on the edge into w, sorted, with their priors
+    // multiplicity vectors (over the clones) of an SNV introduced on the edge into w, sorted, with their priors; none
+    // beyond the limits of transition()
     std::map<std::vector<int>, Entry> of(const std::vector<int>& parent, int w, bool event_at_w) const {
         const int k = parent.size(), p = parent[w];
         std::map<std::vector<int>, Entry> vecs;
+        if (beyond_limit(parent, w)) return vecs;
         if (is_dev(st, parent, dbl, w)) return of_dev(parent, w);
         for (int h = 0; h < 2; ++h) {
             std::vector<int> starts, bef;

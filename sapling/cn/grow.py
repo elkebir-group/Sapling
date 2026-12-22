@@ -53,7 +53,7 @@ from .data import NORMAL, load_bulk, load_truth
 from .filter import FrequencyFilter, prevalence_bounds
 from .run import ancestor_agreement, fmt, relations
 from . import transition as tm
-from .tree import Tree, is_dev, p_lost, p_lost_dev, snv_option_kinds, snv_option_priors, tree_events
+from .tree import MAX_COPIES, Tree, beyond_limit, is_dev, p_lost, p_lost_dev, snv_option_kinds, snv_option_priors, tree_events
 
 
 # ---------------------------------------------------------------------- scoring
@@ -474,7 +474,7 @@ def _prior_term(bulk, options, chosen, omega, alpha):
 def snv_groups(bulk, tree):
     """{(c, s): dict(idx, O, kinds, P, lost, event, truncated)} for every cluster c on the tree
     and segment s with SNVs of c (see tree.snv_option_priors and tree.p_lost); None if a group
-    has no option."""
+    has no option (also: beyond the limits of the prior, tree.beyond_limit)."""
     groups = getattr(bulk, "groups", None)
     if groups is None:
         groups = _groups(bulk)
@@ -484,6 +484,8 @@ def snv_groups(bulk, tree):
     for w in range(1, tree.k):
         for c in tree.clusters[w]:
             for s, idx in groups[c].items():
+                if beyond_limit(st[s], ch, tree.parent, w, dbl):
+                    return None
                 ev = tree.changes(w, s, S)  # a copy-number event on s, or a doubling of a state other than (0, 0)
                 O, kinds, P, trunc = snv_option_priors(st[s], ch, tree.parent, w, ev, doubled=dbl)
                 if len(O) == 0:
@@ -1236,6 +1238,18 @@ class Search:
         t.dev = self.doubling_events
         return t
 
+    def _check_limit(self, tree):
+        """ValueError if a start tree of infinite loss has a copy-number state above MAX_COPIES copies of an allele, on a
+        segment with SNVs (or, prior "transition", on any): no search from it can be scored."""
+        used = set(self.bulk.seg.tolist())
+        bad = [(s, tuple(b)) for x in tree.cn for s, b in sorted(x.items())
+               if max(b) > MAX_COPIES and (self.tprior or s in used)]
+        if bad:
+            raise ValueError(f"the start tree has copy-number states with more than {MAX_COPIES} copies of an allele, the "
+                             "limit of the prior on mutated copy numbers: "
+                             + ", ".join(f"segment {self.bulk.segment_ids[s]} in state {tuple(int(y) for y in b)}" for s, b in bad)
+                             + "; leave these segments out of the instance, or start from trunk 'normal'")
+
     def _grow(self, k):
         P = self.bulk.num_samples
         t0 = self._with_dev(start_tree(self.bulk, self.trunk))
@@ -1247,6 +1261,8 @@ class Search:
                      f"{[(x, self.budget_at(x, k, k0, E0)) for x in range(k0, k + 1)]}")
         self._ctx = "growth"
         r = self._map([(t0, np.tile([0.2, 0.8], (P, 1)))])[0]
+        if not np.isfinite(r[0]):
+            self._check_limit(t0)
         beam = [(t0, r[2], r[0], r[1])]
         if self.budget is not None and t0.num_events() > self._E:
             if self.log:
