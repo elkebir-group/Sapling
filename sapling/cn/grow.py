@@ -1166,8 +1166,27 @@ class Search:
         ps["seconds"] += time.time() - t0
         return out
 
+    def _new_clone_nlp(self, tree):
+        """{(p, s): x} under the transition prior: what a new clone below p (a leaf, or splitting an edge p -> v) that
+        carries an event on s alone adds to -log P outside s: it keeps the states of p on every other segment, and its edge
+        is no doubling (a factor 1 - gamma_d if a doubling could lie on it). 0 without the prior."""
+        S, prm = self.bulk.num_segments, self.tparams
+        if not self.tprior:
+            return {(p, s): 0.0 for p in range(tree.k) for s in range(S)}
+        st, reg, out = tree.states(S), tree.region(), {}
+        for p in range(tree.k):
+            stay = [-tm.log_q(st[s][p][0], st[s][p][0], prm) - tm.log_q(st[s][p][1], st[s][p][1], prm) for s in range(S)]
+            tot = 0.0
+            for x in stay:  # summed as in the core, segment s taken out at the end
+                tot += x
+            if reg[p] is None:
+                tot += -math.log(1.0 - prm.gamma_d)
+            out.update({(p, s): tot - stay[s] for s in range(S)})
+        return out
+
     def _extensions_py(self, tree, u):
-        """_extensions with every extension built in Python (the reference of the C++ pre-screen)."""
+        """_extensions with every extension built in Python (the reference of the C++ pre-screen; without the cluster
+        pre-screen)."""
         if self.growth_events != "prescreen":
             return self._new_clone_candidates(tree, u)
         t0 = time.time()
@@ -1200,6 +1219,9 @@ class Search:
                 items = list(items)
                 for q, j in enumerate(cn):
                     items[j] = (items[j][0], us[q * G + best[q]], items[j][2])
+            # prior "transition": L_s holds -log P_s, the new clone's terms outside s are added
+            new = self._new_clone_nlp(tree)
+            L = L + np.array([new[items[j][0].parent[-1], s] for j, s in zip(cn, segs)])
             gain = np.array([base[x] for x in segs]) - L
             gain[~np.isfinite(gain)] = -np.inf
             order = sorted(range(len(cn)), key=lambda q: (-gain[q], q))
