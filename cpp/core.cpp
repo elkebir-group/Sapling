@@ -1007,6 +1007,34 @@ public:
         return out;
     }
 
+    // Per tree, the sum over the segments of the gain of segment_tm_pass at its usages (L_s before - L_s after of the
+    // segments with a move), computed in parallel over the (tree, segment) pairs.
+    py::array_t<double> segment_tm_gains(const std::vector<TreeArg>& trees,
+                                         const std::vector<py::array_t<double, py::array::c_style | py::array::forcecast>>& u,
+                                         const std::vector<std::vector<std::pair<int, int>>>& add_states, int rounds, int max_moves,
+                                         int m, bool wide_states) {
+        std::vector<Tree> ts;
+        std::vector<std::vector<std::vector<double>>> us;
+        read_trees(trees, u, ts, us);
+        if (static_cast<int>(add_states.size()) != S_) throw std::invalid_argument("add_states: one list per segment");
+        const int T = ts.size();
+        std::vector<SegTree> ctx;
+        for (const Tree& tr : ts) ctx.push_back(seg_tree(tr));
+        std::vector<double> gain(static_cast<size_t>(T) * S_, 0.0);
+        parallel_for(T * S_, [&](int j) {
+            const int t = j / S_, s = j % S_;
+            const SegResult r = seg_tm(ts[t], ctx[t], s, us[t], add_states[s], rounds, max_moves, m, wide_states);
+            if (r.moves > 0) gain[j] = r.base - r.best;
+        });
+        py::array_t<double> out(T);
+        for (int t = 0; t < T; ++t) {
+            double x = 0.0;
+            for (int s = 0; s < S_; ++s) x += gain[static_cast<size_t>(t) * S_ + s];
+            out.mutable_data()[t] = x;
+        }
+        return out;
+    }
+
     // The state-fraction term of L_s for every segment at fixed u (the part of L_s without SNVs).
     std::string cn_loss_name() const { return gauss_ ? "gaussian" : "fractions"; }
 
@@ -1243,7 +1271,8 @@ private:
                     const bool want = out && keep > 0 && warm_state_;
                     std::shared_ptr<TreeState> st = want ? std::make_shared<TreeState>() : nullptr;
                     res[t] = score_one(ts[t], us[t], rounds, max_iterations, init.empty() ? nullptr : init[t].get(),
-                                       st.get(), kin.empty() || kin[t].empty() ? nullptr : &kin[t], want_M);
+                                       st.get(), kin.empty() || kin[t].empty() ? nullptr : &kin[t], want_M,
+                                       T < threads_ ? (threads_ + T - 1) / T : 1);
                     if (want && std::isfinite(res[t].loss) && !st->s.empty()) {
                         std::lock_guard<std::mutex> lock(keep_mutex);
                         const std::pair<double, int> key{res[t].loss, t};
@@ -1454,7 +1483,7 @@ private:
 
     Result score_one(const Tree& tr, const std::vector<std::vector<double>>& u0, int rounds, int max_iterations,
                      const TreeState* init = nullptr, TreeState* out = nullptr, const std::vector<double>* kappa_in = nullptr,
-                     bool want_M = true) const {
+                     bool want_M = true, int sample_threads = 1) const {
         const int k = tr.parent.size();
         long long t_ = now_ns();
         auto lap = [&](int j) { const long long t2 = now_ns(); tm_[j] += t2 - t_; t_ = t2; };
@@ -1666,7 +1695,11 @@ private:
             }
             if (nu_ > 0.0) in.error_rate = {nu_};  // tangent point tau = nu (Instance::error_threshold empty)
             in.vaf_cap = vcap_;
-            for (int p = 0; p < P_; ++p) {
+            struct Out { double loss, lower; long long iterations; };
+            std::vector<Out> sol(P_);
+            auto solve_sample = [&](int p, CopyNumberADMM::Instance& in) {
+                long long t_ = now_ns();
+                auto lap = [&](int j) { const long long t2 = now_ns(); tm_[j] += t2 - t_; t_ = t2; };
                 if (bb_) in.precision = {prec_[p]};  // +inf (or above kMaxPrecision): that sample's rows stay binomial
                 if (merge) {
                     in.variant.assign(nr, 0.0);
@@ -1709,12 +1742,9 @@ private:
                 auto res = CopyNumberADMM::solve(in, opt);
                 lap(7);
                 tm_[10] += static_cast<long long>(res.setup_ms * 1e6);
-                L += res.loss + missing[p];
-                lb += res.lower_bound + missing[p];
+                sol[p] = {res.loss + missing[p], res.lower_bound + missing[p], static_cast<long long>(res.iterations)};
                 u[p] = std::move(res.usages);
                 kap[p] = res.kappa;
-                r.iterations += res.iterations;
-                r.solves += 1;
                 if (keep_state) {
                     SampleState& ss = next.s[p];
                     ss.width = width;
@@ -1723,7 +1753,25 @@ private:
                     ss.w = std::move(res.state);
                 }
                 lap(8);
+            };
+            // the samples are independent given the multiplicities: with threads to spare (fewer trees than threads,
+            // run) they are solved in parallel, each thread on its own copy of the instance; the same results
+            if (sample_threads > 1) {
+                std::atomic<int> next_p{0};
+                pool_for(std::min(sample_threads, P_), sample_threads, [&](int) {
+                    CopyNumberADMM::Instance mine = in;
+                    for (int p; (p = next_p++) < P_;) solve_sample(p, mine);
+                });
+            } else {
+                for (int p = 0; p < P_; ++p) solve_sample(p, in);
             }
+            for (const Out& x : sol) {
+                L += x.loss;
+                lb += x.lower;
+                r.iterations += x.iterations;
+                r.solves += 1;
+            }
+            t_ = now_ns();
             if (keep_state) held = std::move(next);
             r.loss = L + prior_term + tp_term;
             r.lower = lb + prior_term + tp_term;
@@ -1810,6 +1858,12 @@ private:
     template <class F>
     void parallel_for(int N, F f) const {
         py::gil_scoped_release release;
+        pool_for(N, threads_, f);
+    }
+
+    // f(0), ..., f(N - 1) on up to `threads` threads (the caller's included), without the GIL
+    template <class F>
+    static void pool_for(int N, int threads, F f) {
         std::atomic<int> next{0};
         std::exception_ptr error;
         std::mutex error_mutex;
@@ -1825,7 +1879,7 @@ private:
             }
         };
         std::vector<std::thread> pool;
-        const int nt = std::min(threads_, N);
+        const int nt = std::min(threads, N);
         for (int j = 1; j < nt; ++j) pool.emplace_back(work);
         work();
         for (auto& th : pool) th.join();
@@ -1915,9 +1969,24 @@ private:
     }
 
     // L_s of the events ev of segment s at fixed u (see segment_losses); +inf if a group has no option
+    // memo (one segment, one tree with the clusters fixed, one u): the losses of its SNV groups. The loss of the group
+    // of clone w depends on the events of s only through the states of w's parent and of w's subtree and change[w].
+    struct GroupMemo {
+        std::vector<std::vector<int>> sub;  // the subtree of every clone
+        std::unordered_map<std::vector<int>, double, VecHash> loss;
+        std::vector<int> key;
+        explicit GroupMemo(const SegTree& c) : sub(c.k) {
+            for (int j = c.k - 1; j >= 0; --j) {  // children first
+                const int v = c.order[j];
+                sub[v].push_back(v);
+                for (int w : c.ch[v]) sub[v].insert(sub[v].end(), sub[w].begin(), sub[w].end());
+            }
+        }
+    };
+
     double seg_loss(const Tree& tr, const SegTree& c, int s, const std::vector<State>& ev, const std::vector<std::vector<double>>& u,
                     int rounds, const std::vector<std::vector<int>>* Mg = nullptr,
-                    const Omega* om = nullptr) const {
+                    const Omega* om = nullptr, GroupMemo* memo = nullptr) const {
         const int k = c.k;
         std::vector<State> st;
         std::vector<char> change;
@@ -1928,7 +1997,19 @@ private:
         for (int w = 1; w < k; ++w)
             for (int cl : tr.clusters[w]) {
                 if (groups_[cl][s].empty()) continue;
-                L += group_loss(tr, c, st, change, w, cl, s, u, rounds, Mg, om);
+                if (memo) {
+                    auto& key = memo->key;
+                    key.assign({cl, change[w], st[tr.parent[w]].first, st[tr.parent[w]].second});
+                    for (int v : memo->sub[w]) {
+                        key.push_back(st[v].first);
+                        key.push_back(st[v].second);
+                    }
+                    auto it = memo->loss.find(key);
+                    if (it == memo->loss.end()) it = memo->loss.emplace(key, group_loss(tr, c, st, change, w, cl, s, u, rounds)).first;
+                    L += it->second;
+                } else {
+                    L += group_loss(tr, c, st, change, w, cl, s, u, rounds, Mg, om);
+                }
                 if (!std::isfinite(L)) return INF;
             }
         return L;
@@ -2420,7 +2501,8 @@ private:
             return seg_valid(tr, c, cand, st);
         };
         const State none{-1, -1};
-        r.base = r.best = seg_loss(tr, c, s, r.ev, u, rounds);
+        GroupMemo memo(c);
+        r.base = r.best = seg_loss(tr, c, s, r.ev, u, rounds, nullptr, nullptr, &memo);
         for (; r.moves < max_moves; ++r.moves) {
             const std::vector<State> cur = r.ev;
             seg_states(tr, c, cur, st, change);
@@ -2432,7 +2514,7 @@ private:
             bool found = false;
             auto consider = [&]() {
                 if (!valid(cand)) return;
-                const double L = seg_loss(tr, c, s, cand, u, rounds);
+                const double L = seg_loss(tr, c, s, cand, u, rounds, nullptr, nullptr, &memo);
                 if (L < best - tol) { best = L; best_ev = cand; found = true; }
             };
             for (int v = 1; v < k; ++v) {  // drop, move, change of state
@@ -2611,5 +2693,8 @@ PYBIND11_MODULE(_core, m) {
              "One pass of the segment step under the transition prior at fixed u (per segment, in parallel): the best of\n"
              "move, change of state, add (new state: all computed; a state on s: the best m of the pre-screen), drop and\n"
              "merge at the lowest common ancestor, while it lowers L_s. Returns [(s, L_s before, L_s after, moves,\n"
-             "[(clone, x, y), ...]), ...].");
+             "[(clone, x, y), ...]), ...].")
+        .def("segment_tm_gains", &Scorer::segment_tm_gains, py::arg("trees"), py::arg("u"), py::arg("add_states"),
+             py::arg("rounds") = 3, py::arg("max_moves") = 1000, py::arg("m") = 3, py::arg("wide_states") = false,
+             "Per tree, the summed gain of segment_tm_pass at its usages, in parallel over the (tree, segment) pairs.");
 }
