@@ -1,6 +1,6 @@
 """Stability of DeCiFer's elbow choice over restarts, from the saved jobs of scripts/hg008_decifer_run.py.
 
-~/miniforge3/envs/decifer/bin/python scripts/hg008_decifer_elbow.py --decifer DIR [--elbow 0.06] [--draws 2000]
+python scripts/hg008_decifer_elbow.py --decifer DIR [--elbow 0.06] [--draws 2000]
 
 For each K: the objectives of all saved restarts (spread: min, median, max, best/median). Then, for R in
 {4, 8, ..., all}: draw R restarts per K (bootstrap with replacement when R = all, without replacement otherwise),

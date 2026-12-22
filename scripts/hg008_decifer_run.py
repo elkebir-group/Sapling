@@ -1,6 +1,6 @@
 """Run DeCiFer's clustering (raphael-group/decifer, Satas et al. 2021) on the HG008 input, over a grid of K.
 
-~/miniforge3/envs/decifer/bin/python scripts/hg008_decifer_run.py --input decifer.input.tsv --purity purity.tsv
+python scripts/hg008_decifer_run.py --input decifer.input.tsv --purity purity.tsv
     --statetrees state_trees_hg008.txt --out DIR --ks 16 20 24 ... --restarts 3 --maxit 50 --jobs 4
 
 The model, the coordinate descent (`decifer.new_coordinate_ascent.coordinate_descent`) and the elbow rule of

@@ -1,6 +1,6 @@
 """Per-SNV artifact evidence and rule for the HG008 artifact test, step 2.
 
-python scripts/hg008_artifact_test.py --instance /mnt/storage/HG008/sapling-cn/instance_v2 --work DIR --strat STRAT_DIR
+python scripts/hg008_artifact_test.py --instance INSTANCE --work DIR --strat STRAT_DIR
 
 Reads DIR/snv_sets.tsv and DIR/reads/<file>.tsv.gz (hg008_artifact_reads.py). Writes INSTANCE/snv_artifact_evidence.tsv
 (one row per tested SNV), DIR/snv_artifact_evidence_per_bam.tsv (one row per SNV and tumor BAM) and prints the report.

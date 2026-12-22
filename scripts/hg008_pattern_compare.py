@@ -1,7 +1,7 @@
 """Compare the pattern SNV clusters of two HG008 instances where the second is a subset of the first (instance_v3 of
 hg008_instance_subset.py, with snv_map.tsv).
 
-python scripts/hg008_pattern_compare.py --old /mnt/storage/HG008/sapling-cn/instance_v2 --new /mnt/storage/HG008/sapling-cn/instance_v3
+python scripts/hg008_pattern_compare.py --old INSTANCE_V2 --new INSTANCE_V3
 
 Prints: SNV cluster counts (all, >= 20, >= 50 SNVs) in both; adjusted Rand index on the shared SNVs; per old SNV cluster
 (>= 20 SNVs) the SNVs removed and the new SNV cluster holding most of the rest; new SNV clusters whose pattern is not

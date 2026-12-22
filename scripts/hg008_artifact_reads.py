@@ -1,7 +1,7 @@
 """Per-read records at the SNVs of the HG008 artifact test, step 1 of 2.
 
-python scripts/hg008_artifact_reads.py --instance /mnt/storage/HG008/sapling-cn/instance_v2 \
-    --v1-instance /mnt/storage/HG008/sapling-cn/instance --recurring RECURRING_LOW_TSV --out DIR [--jobs 4]
+python scripts/hg008_artifact_reads.py --instance INSTANCE_V2 --v1-instance INSTANCE_V1 \
+    --recurring RECURRING_LOW_TSV --out DIR [--hg008 DATA_DIR] [--jobs 4]
 
 SNV sets (written to DIR/snv_sets.tsv):
   test     every SNV of pattern SNV clusters 45 47 49 50 53 61 62 69 74 76 82 (clusters_pattern.tsv)
@@ -25,6 +25,7 @@ excluded). Output: DIR/reads/<file>.tsv.gz, one row per read; progress is printe
 """
 import argparse
 import gzip
+import os
 import time
 from multiprocessing import Pool
 from pathlib import Path
@@ -37,15 +38,15 @@ TEST = [45, 47, 49, 50, 53, 61, 62, 69, 74, 76, 82]
 TRUNCAL = [1, 3]
 N_CONTROL = 400
 SEED = 20261205
-REF = "/mnt/storage/HG008/ref/GRCh38_no_alt.fna"
-H = "/mnt/storage/HG008"
-FILES = {f"{s}": f"{H}/{s}_bam.bam" for s in ["p21", "p41", "p100"]}
-FILES.update({s: f"{H}/clonal/{s}_bam.bam" for s in ["2D6", "2E6", "3E4", "SC6", "SC9", "SC14", "SC24", "SC28"]})
-FILES["p2"] = f"{H}/other_passages/BCM_HTB3066_MGH3066_p2_MGH3066_p2_1.cram"
-FILES["p13"] = f"{H}/other_passages/BCM_HTB3066_MGH3066_p13_MGH3066_p13_1.cram"
-FILES["p23"] = f"{H}/p23/HG008-T_Illumina_195x_GRCh38-GIABv3.bam"
-FILES["normal2022"] = f"{H}/normal/2022/HG008-N_Illumina_150x_GRCh38.hgv.cram"
-FILES["normal9a"] = f"{H}/normal/HG008-N-D-9a_ILMN-NovaSeqX_145X_GRCh38-GIABv3.bam"
+# in the HG008 data directory (--hg008)
+REF = "ref/GRCh38_no_alt.fna"
+FILES = {s: f"{s}_bam.bam" for s in ["p21", "p41", "p100"]}
+FILES.update({s: f"clonal/{s}_bam.bam" for s in ["2D6", "2E6", "3E4", "SC6", "SC9", "SC14", "SC24", "SC28"]})
+FILES["p2"] = "other_passages/BCM_HTB3066_MGH3066_p2_MGH3066_p2_1.cram"
+FILES["p13"] = "other_passages/BCM_HTB3066_MGH3066_p13_MGH3066_p13_1.cram"
+FILES["p23"] = "p23/HG008-T_Illumina_195x_GRCh38-GIABv3.bam"
+FILES["normal2022"] = "normal/2022/HG008-N_Illumina_150x_GRCh38.hgv.cram"
+FILES["normal9a"] = "normal/HG008-N-D-9a_ILMN-NovaSeqX_145X_GRCh38-GIABv3.bam"
 FLAG_DROP = 0xF04
 WIN = 400
 K = ["chrom", "pos", "ref", "alt"]
@@ -68,10 +69,10 @@ def snv_sets(a):
 
 
 def one_file(job):
-    name, path, snvs, out = job
+    name, path, ref_fa, snvs, out = job
     t0 = time.time()
-    bam = pysam.AlignmentFile(path, reference_filename=REF if path.endswith(".cram") else None)
-    fa = pysam.FastaFile(REF)
+    bam = pysam.AlignmentFile(path, reference_filename=ref_fa if path.endswith(".cram") else None)
+    fa = pysam.FastaFile(ref_fa)
     n = 0
     with gzip.open(out, "wt") as fh:
         fh.write("snv\tallele\tmapq\trev\tdist_end\tbq\tsoftclip\tindel\tother_mm\n")
@@ -139,12 +140,15 @@ def main():
     ap.add_argument("--v1-instance", required=True)
     ap.add_argument("--recurring", required=True)
     ap.add_argument("--out", required=True)
+    ap.add_argument("--hg008", default=os.environ.get("HG008_DIR"), required="HG008_DIR" not in os.environ,
+                    help="HG008 data directory with the read files and ref/ (default $HG008_DIR)")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--files", default=None, help="comma list of file names (default all)")
     ap.add_argument("--all", action="store_true",
                     help="every SNV of --instance; writes OUT/reads_all/<file>/<chrom>.tsv.gz, one job per (file, chrom)")
     a = ap.parse_args()
     out = Path(a.out)
+    ref_fa, files = f"{a.hg008}/{REF}", {nm: f"{a.hg008}/{f}" for nm, f in FILES.items()}
     names = a.files.split(",") if a.files else list(FILES)
     if a.all:
         meta = pd.read_csv(Path(a.instance) / "snvs_meta.tsv", sep="\t")[["snv"] + K].sort_values(["chrom", "pos"])
@@ -155,8 +159,8 @@ def main():
             for ch, g in meta.groupby("chrom"):
                 o = out / "reads_all" / nm / f"{ch}.tsv.gz"
                 if not Path(str(o) + ".done").exists():
-                    jobs.append((f"{nm}/{ch}", FILES[nm], list(g.itertuples(index=False, name=None)), str(o)))
-        jobs.sort(key=lambda j: -len(j[2]))
+                    jobs.append((f"{nm}/{ch}", files[nm], ref_fa, list(g.itertuples(index=False, name=None)), str(o)))
+        jobs.sort(key=lambda j: -len(j[3]))
         print(f"{len(jobs)} (file, chrom) jobs to run", flush=True)
         t0 = time.time()
         with Pool(a.jobs) as pool:
@@ -170,7 +174,7 @@ def main():
     print(s.groupby("set").snv.nunique().to_string(), flush=True)
     u = s.drop_duplicates("snv").sort_values(["chrom", "pos"])
     snvs = list(u[["snv"] + K].itertuples(index=False, name=None))
-    jobs = [(nm, FILES[nm], snvs, str(out / "reads" / f"{nm}.tsv.gz")) for nm in names
+    jobs = [(nm, files[nm], ref_fa, snvs, str(out / "reads" / f"{nm}.tsv.gz")) for nm in names
             if not (out / "reads" / f"{nm}.tsv.gz.done").exists()]
     # largest-first is irrelevant (I/O bound); keep the CRAM early since it decodes slowest
     jobs.sort(key=lambda j: j[0] != "normal2022")

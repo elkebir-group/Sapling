@@ -11,6 +11,7 @@ are recorded only. Calls decifer2's estimator (DIR on sys.path); writes OUT/nois
 """
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -19,7 +20,8 @@ import numpy as np
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--decifer2", default="/home/melkebir/projects/fastppm-cn/decifer2")
+    ap.add_argument("--decifer2", default=os.environ.get("DECIFER2_DIR"), required="DECIFER2_DIR" not in os.environ,
+                    help="checkout of decifer2 with its data/HG008 (default $DECIFER2_DIR)")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     root = Path(a.decifer2)

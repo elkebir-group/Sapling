@@ -1,6 +1,6 @@
 """Validate the SNV clusters of HG008 instance_v2: artifact SNV clusters, colony founder/later split, DeCiFer vs PyClone-VI.
 
-~/miniforge3/envs/decifer/bin/python scripts/hg008_recluster_validate.py --instance DIR --v1 DIR --recurring TSV --out DIR
+python scripts/hg008_recluster_validate.py --instance DIR --v1 DIR --recurring TSV --out DIR
 
 Inputs: DIR/{snvs.tsv, cn.tsv, snv_filter.tsv, noise.json, clusters.tsv[, clusters_pyclone.tsv]}; --v1 the v1 instance
 and --recurring its recurring-low table (`recurring_low.py`: >= 3 variant reads and VAF (x+y) < 1/4 in >= 2 colonies),

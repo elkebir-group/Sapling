@@ -44,6 +44,7 @@ input (`decifer.input.tsv`, one row per SNV and sample with every state of 𝒞_
 fraction 0) and `purity.tsv` (1.0 in every sample).
 """
 import argparse
+import os
 from pathlib import Path
 
 import numpy as np
@@ -210,7 +211,8 @@ def read_state_tree_sets(path):
 
 def main():
     ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    ap.add_argument("--decifer2", default="/home/melkebir/projects/fastppm-cn/decifer2")
+    ap.add_argument("--decifer2", default=os.environ.get("DECIFER2_DIR"), required="DECIFER2_DIR" not in os.environ,
+                    help="checkout of decifer2 with its data/HG008 (default $DECIFER2_DIR)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--min-vaf", type=float, default=0.1, help="--snv-filter vaf only")
     ap.add_argument("--snv-filter", choices=["vaf", "binom"], default="vaf",

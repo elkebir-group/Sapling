@@ -1,6 +1,6 @@
 """HG008 SNV clusters from colony-state patterns, refined by bulk fractions.
 
-~/miniforge3/envs/decifer/bin/python scripts/hg008_pattern_clusters.py --instance DIR --pattern-instance DIR2 --work DIR3
+python scripts/hg008_pattern_clusters.py --instance DIR --pattern-instance DIR2 --work DIR3
 
 Inputs: DIR/{snvs.tsv, cn.tsv, noise.json} (an instance written by hg008_instance.py --snv-filter binom or derived from
 one), read-error rate ν.

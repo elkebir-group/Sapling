@@ -107,6 +107,19 @@ Counts of 0 are left out.
 
 `run.py`, `place.py` and `fixtopo.py` are earlier experiments: one sample with reads drawn from the clonesim proportions, and placement of events on a fixed topology.
 
+### Scripts for HG008
+
+The scripts in `scripts/` prepare and check the HG008 instances; `--help` lists the arguments of each.
+Instances and work directories are required arguments.
+The two input directories are arguments with an environment variable as their default, and it is an error to give neither:
+
+| argument | default | directory | used by |
+|---|---|---|---|
+| `--decifer2` | `$DECIFER2_DIR` | checkout of decifer2 with its `data/HG008` | `hg008_instance.py`, `hg008_noise.py`, `hg008_copy_numbers.py` |
+| `--hg008` | `$HG008_DIR` | HG008 data directory (read files, `ref/`, `ascat/bins/`) | `hg008_artifact_reads.py`, `hg008_copy_numbers.py` |
+
+`hg008_decifer_run.py`, `hg008_decifer_elbow.py`, `hg008_pattern_clusters.py` and `hg008_recluster_validate.py` were run in a conda environment with DeCiFer; `hg008_artifact_reads.py` needs pysam.
+
 ## Model
 
 The tree has the normal clone as its root, in state (1,1) on every segment.

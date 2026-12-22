@@ -31,7 +31,7 @@ If you choose to use [fastppm](https://github.com/elkebir-group/fastppm), please
 
 ```bash
 ls -alFh fastppm*
-lrwxr-xr-x 1 melkebir 72 Jan 28 14:33 fastppm.cpython-311-darwin.so -> /Users/melkebir/Projects/fastppm/build/src/fastppm.cpython-311-darwin.so*
+lrwxr-xr-x 1 user 72 Jan 28 14:33 fastppm.cpython-311-darwin.so -> <fastppm>/build/src/fastppm.cpython-311-darwin.so*
 ```
 
 ## I/O Format

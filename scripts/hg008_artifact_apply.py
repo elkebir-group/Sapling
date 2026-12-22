@@ -1,7 +1,6 @@
 """Apply the control-calibrated artifact rule (rule.json of hg008_artifact_test.py, unchanged) to every SNV of an instance.
 
-python scripts/hg008_artifact_apply.py --instance /mnt/storage/HG008/sapling-cn/instance_v2 \
-    --work /mnt/storage/HG008/artifacts --strat /mnt/storage/HG008/ref/giab-strat-v3.6 [--jobs 6] \
+python scripts/hg008_artifact_apply.py --instance INSTANCE --work WORK --strat STRAT_DIR [--jobs 6] \
     [--tumor-files p21,p41,...] [--chroms chr21,chr22] [--out FILE]
 
 Reads WORK/reads_all/<file>/<chrom>.tsv.gz (hg008_artifact_reads.py --all) and WORK/rule.json. Per SNV it computes the

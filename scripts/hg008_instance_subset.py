@@ -1,7 +1,6 @@
 """An HG008 instance minus a list of SNVs (instance_v3 = instance_v2 minus the artifact-rule and tandem-repeat SNVs).
 
-python scripts/hg008_instance_subset.py --instance /mnt/storage/HG008/sapling-cn/instance_v2 --remove REMOVE.tsv \
-    --out /mnt/storage/HG008/sapling-cn/instance_v3
+python scripts/hg008_instance_subset.py --instance INSTANCE_V2 --remove REMOVE.tsv --out INSTANCE_V3
 
 REMOVE.tsv: columns snv (ids of --instance), chrom, pos, reason; copied to OUT/snv_removed.tsv. The kept SNVs are
 renumbered 0..n-1 in their old order; segments left without SNVs are dropped (as hg008_instance.py leaves out segments

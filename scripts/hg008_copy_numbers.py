@@ -2,8 +2,8 @@
 """Observed mean copy numbers (hat c^a_sp, hat c^b_sp) of every (segment, sample) of an HG008 instance and their 2 x 2
 covariance V_sp, for the Gaussian copy-number loss of Sapling-CN (decifer2/docs/methods/gaussian-copy-number-loss.md).
 
-    python scripts/hg008_copy_numbers.py [instance dir] [--out copy_numbers.tsv] [--nu noise|0] [--force]
-    python scripts/hg008_copy_numbers.py [instance dir] --tau median
+    python scripts/hg008_copy_numbers.py INSTANCE [--decifer2 DIR] [--hg008 DIR] [--out copy_numbers.tsv] [--nu noise|0] [--force]
+    python scripts/hg008_copy_numbers.py INSTANCE [--decifer2 DIR] [--hg008 DIR] --tau median
 
 
 Inputs: refphase
@@ -47,17 +47,25 @@ Writes <instance>/copy_numbers_tau.tsv (the columns of copy_numbers.tsv; var_a, 
 sum_s 1/2 r^2_sp at tau = 0 and at tau_p, flag; the source).
 """
 import argparse
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
-D2 = Path("/home/melkebir/projects/fastppm-cn/decifer2")
-BINS = Path("/mnt/storage/HG008/ascat/bins")
+D2 = Path(os.environ.get("DECIFER2_DIR", "."))                       # --decifer2: checkout of decifer2
+BINS = Path(os.environ.get("HG008_DIR", ".")) / "ascat/bins"         # --hg008: HG008 data directory
 RP = BINS / "refphase_v2_rho1/out"
 SAMPLES = ["p2", "p13", "p21", "p23", "p41", "p100", "2D6", "2E6", "3E4", "SC6", "SC9", "SC14", "SC24", "SC28"]
 R1_MAX = 1 - 1e-6
+
+
+def set_inputs(decifer2, hg008):
+    """The input directories of every function here (--decifer2, --hg008)."""
+    global D2, BINS, RP
+    D2, BINS = Path(decifer2), Path(hg008) / "ascat/bins"
+    RP = BINS / "refphase_v2_rho1/out"
 
 
 def joint_segments(segs):
@@ -354,7 +362,11 @@ def main_tau(inst):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("instance", nargs="?", default="/mnt/storage/HG008/sapling-cn/instance_v7_pattern")
+    ap.add_argument("instance", help="instance directory")
+    ap.add_argument("--decifer2", default=os.environ.get("DECIFER2_DIR"), required="DECIFER2_DIR" not in os.environ,
+                    help="checkout of decifer2 with its data/HG008 (default $DECIFER2_DIR)")
+    ap.add_argument("--hg008", default=os.environ.get("HG008_DIR"), required="HG008_DIR" not in os.environ,
+                    help="HG008 data directory with ascat/bins (default $HG008_DIR)")
     ap.add_argument("--out", default=None, help="output file (default <instance>/copy_numbers.tsv)")
     ap.add_argument("--mean", choices=["v4", "bin"], default="v4")
     ap.add_argument("--nu", choices=["noise", "0"], default="noise", help="read-error rate of the BAF: noise.json or none")
@@ -364,6 +376,7 @@ def main():
     ap.add_argument("--tau", choices=["none", "median"], default="none",
                     help="median: tau_p^2 by the median rule; writes copy_numbers_tau.tsv and tau.json only")
     a = ap.parse_args()
+    set_inputs(a.decifer2, a.hg008)
     if a.tau == "median":
         return main_tau(a.instance)
     out = Path(a.out) if a.out else Path(a.instance) / "copy_numbers.tsv"
